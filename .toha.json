@@ -1,0 +1,44 @@
+{
+  "$schema": "https://wyrd.foo/toha/schemas/applied-record/1",
+  "applications": [
+    {
+      "answers": {
+        "workspace": "iradesa"
+      },
+      "commit": null,
+      "context": {},
+      "generated": "2026-11-17T00:48:41.620490478+00:00[Etc/UTC]",
+      "parts": [],
+      "paths": {
+        "AGENTS.md": {
+          "blob": "f4eaa26419cf3c81e4226461aa9d1b68ec66ee04",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "bin/AGENTS.md": {
+          "blob": "22eea25f2fb5dc9fbdf6f0082e252b11853a0be0",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "dags/AGENTS.md": {
+          "blob": "a80987b229a8b5625d85bb6a4e7251dffaf205d8",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "tests/AGENTS.md": {
+          "blob": "5dc64c25184ffca1a44a7e048ab12fb6a0b1eaae",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "wiki/AGENTS.md": {
+          "blob": "32ba317d302bebb3b3827fbe045b8d57e562d72d",
+          "mode": "100644",
+          "origin": "toha"
+        }
+      },
+      "source": "/workflows/main",
+      "target": ".",
+      "template": "/workflows/main"
+    }
+  ]
+}
