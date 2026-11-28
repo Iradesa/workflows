@@ -1,0 +1,12 @@
+# Drains persisted Dagu failure triage incidents queued during a T3 Code outage
+# or workspace launch-budget deferral. Excluded from triage by identity in
+# /etc/dagu/triage.json so its own failure never spawns a triage thread.
+description: Drain pending Dagu failure triage incidents after a T3 outage or rate-limit deferral
+
+schedule: "*/5 * * * *"
+overlap_policy: skip
+timeout_sec: 120
+
+steps:
+  - name: recover
+    run: dagu-failure-triage recover --config /etc/dagu/triage.json

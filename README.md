@@ -113,3 +113,49 @@ Test: `tests/fork-sync/sync.sh` dry-runs the DAG for the precondition, then runs
 fork, with `gh` and `ntfy` stubbed on PATH. It covers the skip, not behind, the
 fast-forward, the rebase, dropped merge commits, a conflict, duplicate-alert
 suppression, issues disabled and a lease failure.
+
+## Shared notification & thread helpers
+
+Two shared commands live in `bin/` and are wrapped by matching sub-DAGs in
+`sub-dags/` so both normal workflows and out-of-band handlers share one
+implementation:
+
+- **`bin/notify-send` / `sub-dags/notify.yml`:** sends an `ntfy` alert using
+  `NTFY_TOPIC` or an on-demand OpenBao/Wyrwood read (`kv/workspace/ntfy`, field
+  `topic`) without printing the topic.
+- **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses
+  a local T3 Code thread with a fixed automation banner, model options
+  (`--option`), reuse by stored ID or exact unsettled title, post-timeout
+  reconciliation, and stripped Git operator environment variables. Prints
+  `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
+
+## Dagu failure triage
+
+`bin/dagu-failure-triage` handles `dag.run.failed` and
+`dag.run.partially_succeeded` events delivered by Dagu's built-in notification
+command channel (`dagu-failure-triage handle --config /etc/dagu/triage.json`),
+and drains queued incidents after T3 outages or rate-limit deferrals via
+`sub-dags/dagu-triage-recover.yml` (`dagu-failure-triage recover`).
+
+- Deduplicates events under an exclusive file lock (`triage.lock`) with atomic
+  state writes, coalesces parent/child failures for the same root run, resolves
+  durable log paths from persisted Dagu status (never `EXECUTION_LOG`) inside
+  configured log roots, and never includes raw output, params, or secrets in
+  prompts or alerts.
+- Enforces storm control: one open thread per DAG, at most one repeat digest
+  every 6 hours, a 6-hour reopen cooldown after thread settlement/archival, and
+  at most 5 new triage threads per workspace per hour.
+- Falls back to a single rate-limited `ntfy` alert (at most every 6 hours) when
+  T3 is unavailable, and excludes `dagu-triage-recover` (and any configured
+  helpers, including child runs of excluded roots) to prevent recursion.
+
+Tests:
+
+- `tests/dagu-failure-triage/test.py` exercises `notify-send`,
+  `t3-thread-start`, and `dagu-failure-triage` across deduplication,
+  concurrency, storm control, outages, recursion, prompt-injection hygiene, and
+  Git operator stripping.
+- `tests/dagu-failure-triage/live-dagu.sh` runs an isolated Dagu 2.27 instance
+  to verify command-channel delivery for failures, partial successes,
+  child-only failures under passing parents, per-DAG overrides, custom
+  `handler_on` hooks, and monitor restart catch-up.

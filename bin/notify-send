@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Sends an ntfy notification using the workspace's ntfy topic.
+#
+# Resolves the topic in order: --topic, $NTFY_TOPIC, or OpenBao/Wyrwood at
+# kv/workspace/ntfy (field: topic). Never prints the topic to stdout or stderr.
+#
+# Usage:
+#   notify-send [--title TITLE] [--priority PRIORITY] [--tags TAGS]
+#               [--url URL] [--topic TOPIC] [--server URL]
+#               [--message TEXT | -]
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'EOF'
+usage: notify-send [--title TITLE] [--priority PRIORITY] [--tags TAGS]
+                   [--url URL] [--topic TOPIC] [--server URL]
+                   [--message TEXT | -]
+EOF
+    exit 2
+}
+
+title=""
+priority=""
+tags=""
+url=""
+topic=""
+server="${NTFY_SERVER:-https://ntfy.sh}"
+message=""
+have_message=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --title)    [ $# -ge 2 ] || usage; title=$2; shift 2 ;;
+        --priority) [ $# -ge 2 ] || usage; priority=$2; shift 2 ;;
+        --tags)     [ $# -ge 2 ] || usage; tags=$2; shift 2 ;;
+        --url|--click) [ $# -ge 2 ] || usage; url=$2; shift 2 ;;
+        --topic)    [ $# -ge 2 ] || usage; topic=$2; shift 2 ;;
+        --server)   [ $# -ge 2 ] || usage; server=$2; shift 2 ;;
+        --message)  [ $# -ge 2 ] || usage; message=$2; have_message=1; shift 2 ;;
+        -)          message=$(cat); have_message=1; shift ;;
+        -h|--help)  usage ;;
+        *)          usage ;;
+    esac
+done
+
+if [ "$have_message" -eq 0 ]; then
+    if [ ! -t 0 ]; then
+        message=$(cat)
+        have_message=1
+    fi
+fi
+
+if [ "$have_message" -eq 0 ] || [ -z "$message" ]; then
+    echo "notify-send: message is required" >&2
+    exit 2
+fi
+
+if [ -z "$topic" ]; then
+    topic="${NTFY_TOPIC:-}"
+fi
+
+if [ -z "$topic" ] && command -v bao >/dev/null 2>&1; then
+    vault_addr="${VAULT_ADDR:-${BAO_ADDR:-unix:///run/wyrwood/vault.sock}}"
+    secret_path="${NTFY_VAULT_PATH:-kv/workspace/ntfy}"
+    secret_field="${NTFY_VAULT_FIELD:-topic}"
+    if fetched=$(VAULT_ADDR="$vault_addr" BAO_ADDR="$vault_addr" \
+        bao kv get "-field=${secret_field}" "$secret_path" 2>/dev/null); then
+        topic="$fetched"
+    fi
+fi
+
+if [ -z "$topic" ]; then
+    echo "notify-send: ntfy topic unavailable (set NTFY_TOPIC or configure Wyrwood access)" >&2
+    exit 1
+fi
+
+if ! command -v ntfy >/dev/null 2>&1; then
+    echo "notify-send: ntfy CLI is not installed" >&2
+    exit 1
+fi
+
+args=(pub)
+[ -n "$title" ] && args+=(--title "$title")
+[ -n "$priority" ] && args+=(--priority "$priority")
+[ -n "$tags" ] && args+=(--tags "$tags")
+[ -n "$url" ] && args+=(--click "$url")
+args+=("${server%/}/${topic}" "$message")
+
+# Clear NTFY_TOPIC before calling ntfy: when NTFY_TOPIC is set in the
+# environment, ntfy treats all positional arguments (including the target URL)
+# as the notification body. Also suppress raw stderr so the topic is never leaked.
+if ! env -u NTFY_TOPIC ntfy "${args[@]}" >/dev/null 2>&1; then
+    echo "notify-send: ntfy publish failed" >&2
+    exit 1
+fi

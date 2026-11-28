@@ -1,0 +1,57 @@
+# Starts or reuses a T3 Code thread in the target project. Wraps
+# bin/t3-thread-start so normal DAGs can `call: t3-thread-start` while
+# out-of-band commands (such as Dagu failure triage) call the CLI directly.
+#
+# Exposes THREAD_ID, LINK, and CREATED as step outputs.
+description: Start or reuse a T3 Code thread in a project without a Git operator
+
+shell: bash
+
+params:
+  - PROJECT: ""
+  - TITLE: ""
+  - MESSAGE: ""
+  - PROVIDER: ""
+  - MODEL: ""
+  - OPTIONS: ""
+  - WORKTREE: ""
+  - BRANCH: ""
+  - THREAD_ID: ""
+  - BANNER: ""
+
+timeout_sec: 120
+
+steps:
+  - name: start
+    output: RESULT
+    run: |
+      set -eu
+      args=(--project "${PROJECT}" --title "${TITLE}")
+      [ -n "${PROVIDER:-}" ] && args+=(--provider "${PROVIDER}")
+      [ -n "${MODEL:-}" ] && args+=(--model "${MODEL}")
+      if [ -n "${OPTIONS:-}" ]; then
+        IFS=',' read -r -a opt_list <<< "${OPTIONS}"
+        for opt in "${opt_list[@]}"; do
+          [ -n "${opt}" ] && args+=(--option "${opt}")
+        done
+      fi
+      [ -n "${WORKTREE:-}" ] && args+=(--worktree "${WORKTREE}")
+      [ -n "${BRANCH:-}" ] && args+=(--branch "${BRANCH}")
+      [ -n "${THREAD_ID:-}" ] && args+=(--thread-id "${THREAD_ID}")
+      [ -n "${BANNER:-}" ] && args+=(--banner "${BANNER}")
+      printf '%s' "${MESSAGE}" | t3-thread-start "${args[@]}" --message -
+  - name: thread_id
+    depends: [start]
+    output: THREAD_ID
+    run: |
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "THREAD_ID" { sub(/^[^=]*=/, ""); print; exit }'
+  - name: link
+    depends: [start]
+    output: LINK
+    run: |
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "LINK" { sub(/^[^=]*=/, ""); print; exit }'
+  - name: created
+    depends: [start]
+    output: CREATED
+    run: |
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "CREATED" { sub(/^[^=]*=/, ""); print; exit }'

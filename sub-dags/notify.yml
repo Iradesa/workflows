@@ -1,0 +1,26 @@
+# Sends an ntfy notification using the workspace's ntfy topic (from base.yml
+# NTFY_TOPIC or Wyrwood). Wraps bin/notify-send so normal DAGs can `call: notify`
+# while out-of-band commands (such as Dagu failure triage) call notify-send directly.
+description: Send an ntfy notification using the workspace topic
+
+shell: bash
+
+params:
+  - MESSAGE: ""
+  - TITLE: ""
+  - URL: ""
+  - PRIORITY: ""
+  - TAGS: ""
+
+timeout_sec: 60
+
+steps:
+  - name: send
+    run: |
+      set -eu
+      args=()
+      [ -n "${TITLE:-}" ] && args+=(--title "${TITLE}")
+      [ -n "${URL:-}" ] && args+=(--url "${URL}")
+      [ -n "${PRIORITY:-}" ] && args+=(--priority "${PRIORITY}")
+      [ -n "${TAGS:-}" ] && args+=(--tags "${TAGS}")
+      printf '%s' "${MESSAGE}" | notify-send "${args[@]}" -
