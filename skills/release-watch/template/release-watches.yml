@@ -1,0 +1,19 @@
+# GitHub releases and tags this workspace reacts to. release-watch-poll (scheduled by
+# dags/release-watch.yml) reads it; see /workflows/main/skills/release-watch/SKILL.md
+# for every field. Check it with: release-watch check
+#
+# watches:
+#   - name: t3code-stable            # unique in this workspace: a-z, 0-9, - and _
+#     repo: pingdotgg/t3code
+#     kind: release                  # release (default) or tag
+#     source: [feed]                 # feed (default), webhook (wyrd-company only), or both
+#     latest: true                   # also follow /releases/latest, for noisy feeds
+#     match:
+#       tag: '^v\d+\.\d+\.\d+$'
+#       exclude: []
+#       prerelease: false
+#     coalesce: newest               # all (default) or newest
+#     run: t3code-release            # handler DAG in dags/
+#     params:
+#       PROJECT: /workspace/...
+watches: []

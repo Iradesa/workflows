@@ -1,0 +1,44 @@
+# Dispatches a GitHub Actions workflow and waits for its run (bin/gh-workflow-run).
+#
+# Outputs CONCLUSION (success, failure, cancelled, timed_out, ...) and RUN_URL. The run
+# succeeds whatever the conclusion, so the caller decides what a failed workflow means.
+# It fails when the dispatch fails, or when GitHub accepted the dispatch but returned no
+# run to follow; the workflow may then be running, and a retry dispatches it again.
+# The gh shim mints the App's token for REPO's
+# owner, so the App needs actions: write there.
+#
+# From a DAG:
+#   - id: e2e
+#     action: dag.run
+#     with:
+#       dag: gh-workflow-run
+#       params: {REPO: owner/name, WORKFLOW: test.yml, INPUTS: '{"version": "1.2.3"}'}
+#     output: E2E
+#   - depends: [e2e]
+#     run: echo "${E2E.outputs.CONCLUSION} ${E2E.outputs.RUN_URL}"
+description: Dispatch a GitHub Actions workflow and wait for its conclusion
+
+params:
+  - REPO: ""
+  - WORKFLOW: ""
+  - INPUTS: "{}"
+  - REF: ""
+  - TIMEOUT_SEC: "3600"
+
+# Callers may test several versions at once
+overlap_policy: all
+
+steps:
+  - id: dispatch
+    env:
+      - GH_WORKFLOW_RUN_TIMEOUT: ${TIMEOUT_SEC}
+    run: gh-workflow-run "$REPO" "$WORKFLOW" "$INPUTS" "$REF"
+    output: RESULT
+  - id: conclusion
+    depends: [dispatch]
+    run: printenv RESULT | jq -r .conclusion
+    output: CONCLUSION
+  - id: run_url
+    depends: [dispatch]
+    run: printenv RESULT | jq -r .run_url
+    output: RUN_URL

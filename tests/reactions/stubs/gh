@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# gh stand-in for tests/reactions/reactions.sh. Logs each call and stdin to $STUB_STATE/gh.log.
+#   workflow run: prints a run URL, unless STUB_GH_NO_URL or
+#                 STUB_GH_DISPATCH_FAIL is set
+#   run view:     in_progress until $STUB_STATE/run-done exists, then completed with
+#                 $STUB_GH_CONCLUSION [success]
+set -euo pipefail
+printf 'gh %s\n' "$*" >>"$STUB_STATE/gh.log"
+case "$1 $2" in
+    "workflow run")
+        [[ " $* " == *" --json "* ]] && { printf 'stdin %s\n' "$(cat)" >>"$STUB_STATE/gh.log"; }
+        [ -n "${STUB_GH_DISPATCH_FAIL:-}" ] && { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; }
+        echo "✓ Created workflow_dispatch event for t.yml at main"
+        [ -n "${STUB_GH_NO_URL:-}" ] || echo "  https://github.com/o/r/actions/runs/42"
+        ;;
+    "run view")
+        if [ -e "$STUB_STATE/run-done" ]; then
+            printf '{"status":"completed","conclusion":"%s"}\n' "${STUB_GH_CONCLUSION:-success}"
+        else
+            touch "$STUB_STATE/run-done"
+            echo '{"status":"in_progress","conclusion":""}'
+        fi
+        ;;
+    *) echo "gh stub: unexpected $*" >&2; exit 2 ;;
+esac

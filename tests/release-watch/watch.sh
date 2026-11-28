@@ -1,0 +1,711 @@
+#!/usr/bin/env bash
+# Exercises bin/release-watch against file:// fixtures standing in for github.com and
+# its REST API, with dagu and notify-send stubbed on PATH (tests/release-watch/stubs). The
+# recorded T3 Code feeds (fixtures/) check parsing; small generated feeds drive the
+# delivery cases. No network, no real Dagu.
+# Usage: tests/release-watch/watch.sh
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+here="$root/tests/release-watch"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+export PATH="$here/stubs:$root/bin:$PATH"
+export RELEASE_WATCH_DAGU=dagu RELEASE_WATCH_DAGU_CONFIG=/dev/null RELEASE_WATCH_WORKSPACE=test
+unset WORKSPACE
+
+failures=0
+checks=0
+check() { # check DESCRIPTION COMMAND...
+    local what=$1; shift
+    checks=$((checks + 1))
+    if "$@" >/dev/null 2>&1; then
+        echo "ok   $case_name: $what"
+    else
+        echo "FAIL $case_name: $what" >&2
+        failures=$((failures + 1))
+    fi
+}
+
+# new_case NAME: empty fixtures, state and stub logs
+new_case() {
+    case_name=$1
+    dir="$scratch/$1"
+    mkdir -p "$dir/web" "$dir/api" "$dir/stub"
+    export RELEASE_WATCH_GITHUB="file://$dir/web" RELEASE_WATCH_API="file://$dir/api"
+    export RELEASE_WATCH_STATE="$dir/state" RELEASE_WATCHES="$dir/watches.yml" STUB_STATE="$dir/stub"
+    export RELEASE_WATCH_DAGS="$dir/dags"
+    mkdir -p "$RELEASE_WATCH_DAGS"
+    : >"$STUB_STATE/dagu.log"
+    : >"$STUB_STATE/notify.log"
+}
+# watches YAML: the watch list for this case, with an empty handler DAG for each run
+watches() {
+    cat >"$RELEASE_WATCHES"
+    local run
+    for run in $(yq '.watches[].run' "$RELEASE_WATCHES" 2>/dev/null); do
+        [ -e "$RELEASE_WATCH_DAGS/$run.yaml" ] || touch "$RELEASE_WATCH_DAGS/$run.yml"
+    done
+}
+# feed REPO KIND TAG...: an Atom feed for REPO (releases or tags), tags newest first
+feed() {
+    local repo=$1 kind=$2; shift 2
+    mkdir -p "$dir/web/$repo"
+    {
+        echo '<?xml version="1.0" encoding="UTF-8"?>'
+        echo '<feed xmlns="http://www.w3.org/2005/Atom">'
+        for t in "$@"; do
+            echo "<entry><id>tag:github.com,2008:Repository/1/$t</id><updated>2026-11-28T00:00:00Z</updated>"
+            echo "<link rel=\"alternate\" type=\"text/html\" href=\"https://github.com/$repo/releases/tag/$t\"/>"
+            echo "<title>Release $t</title></entry>"
+        done
+        echo '</feed>'
+    } >"$dir/web/$repo/$kind.atom"
+}
+# latest REPO TAG: /releases/latest redirects to TAG
+latest() {
+    mkdir -p "$dir/web/$1/releases"
+    echo "https://github.com/$1/releases/tag/$2" >"$dir/web/$1/releases/latest.location"
+}
+# release REPO TAG PRERELEASE: the REST API's release for TAG
+release() {
+    mkdir -p "$dir/api/repos/$1/releases/tags"
+    printf '{"tag_name":"%s","name":"Release %s","html_url":"https://github.com/%s/releases/tag/%s","published_at":"2026-11-28T00:00:00Z","prerelease":%s,"draft":false}\n' \
+        "$2" "$2" "$1" "$2" "$3" >"$dir/api/repos/$1/releases/tags/$2.json"
+}
+poll() { # poll: runs release-watch poll, leaving its status in rc and output in out
+    rc=0
+    out=$(release-watch poll "$@" 2>&1) || rc=$?
+    printf '%s\n' "$out" >>"$dir/run.log"
+}
+enqueued() { grep -c "^enqueue $1 " "$STUB_STATE/dagu.log" || true; }
+is() { [ "$1" = "$2" ]; }
+has() { grep -Fq -- "$2" <<<"$1"; }
+param() { # param RUN_ID KEY: the value of KEY in the params enqueued as RUN_ID
+    jq -r --arg k "$2" '.[$k]' "$STUB_STATE/params-$1.json"
+}
+
+t3_watch='watches:
+  - name: t3code-stable
+    repo: pingdotgg/t3code
+    latest: true
+    match: {tag: '"'"'^v\d+\.\d+\.\d+$'"'"', prerelease: false}
+    coalesce: newest
+    run: t3code-release
+    params: {PROJECT: /workspace/workspaces/devcontainers}'
+
+# --- the watch list -----------------------------------------------------------
+
+new_case check
+echo "$t3_watch" | watches
+check "a valid list passes" release-watch check
+watches <<'EOF'
+watches:
+  - {name: Bad Name, repo: x/y, run: h}
+  - {name: two, repo: noslash, run: h}
+  - {name: three, repo: a/b, run: h, source: [webhook], kind: tag}
+  - {name: four, repo: a/b, run: h, params: {TAG: x}}
+  - {name: five, repo: a/b, run: h, colour: blue}
+  - {name: six, repo: a/b, run: h}
+  - {name: six, repo: a/b, run: h}
+EOF
+rc=0; out=$(release-watch check 2>&1) || rc=$?
+check "an invalid list fails" is "$rc" 1
+check "names the bad name" has "$out" "watches[0]: name 'Bad Name'"
+check "names the bad repo" has "$out" "watches[1]: two: repo"
+check "refuses tag webhooks" has "$out" "watches[2]: three: webhook covers releases only"
+check "refuses event params" has "$out" "watches[3]: four: params may not set event fields ['TAG']"
+check "refuses unknown fields" has "$out" "watches[4]: unknown fields ['colour']"
+check "refuses duplicate names" has "$out" "duplicate name six"
+
+# --- versions -------------------------------------------------------------------
+
+case_name=newer
+check "0.1.14 is newer than 0.1.13" release-watch newer v0.1.14 v0.1.13
+check "0.1.10 is newer than 0.1.9" release-watch newer v0.1.10 0.1.9
+check "a release is newer than its nightly" release-watch newer v0.1.14 v0.1.14-nightly.20261128.5399
+check "a nightly is not newer than its release" bash -c '! release-watch newer v0.1.14-nightly.1 v0.1.14'
+check "nightly 10 is newer than nightly 9" release-watch newer 1.0.0-nightly.10 1.0.0-nightly.9
+check "equal is not newer" bash -c '! release-watch newer v1.2.0 1.2'
+new_case run-id
+watches <<EOF
+$t3_watch
+  - {name: abcdefghijklmnopqrstuvwxyz012345, repo: a/b, run: h}
+EOF
+id=$(release-watch run-id t3code-stable v0.1.14)
+check "run IDs keep only Dagu's characters" bash -c "[[ '$id' =~ ^rw-t3code-stable-v0_1_14-[0-9a-f]{8}$ ]]"
+long=$(release-watch run-id abcdefghijklmnopqrstuvwxyz012345 v1.2.3-nightly.20261128.automation-run.1234567890)
+check "the longest watch name and a long tag fit with a replay suffix" test "$(( ${#long} + 12 ))" -le 63
+other=$(release-watch run-id abcdefghijklmnopqrstuvwxyz012345 v1.2.3-nightly.20261128.automation-run.1234567891)
+check "tags cut to the same prefix still get different IDs" test "$long" != "$other"
+
+# --- the recorded T3 Code feeds -------------------------------------------------
+
+new_case recorded
+echo "$t3_watch" | watches
+mkdir -p "$dir/web/pingdotgg/t3code"
+cp "$here/fixtures/t3code-releases.atom" "$dir/web/pingdotgg/t3code/releases.atom"
+latest pingdotgg/t3code v0.1.13
+poll
+check "the first poll succeeds" is "$rc" 0
+check "the first poll starts nothing" is "$(enqueued t3code-release)" 0
+seen=$(jq -r '.seen | join(" ")' "$RELEASE_WATCH_STATE/t3code-stable.json")
+check "it records the nightlies" has "$seen" "v0.1.14-nightly.20261128.5399"
+check "it records tags with slashes" has "$seen" "mobile-ios-build/testflight/3.0.0/3ba2f8f6aa2b6a0aeb52e2e5d8bb925528c1aefe"
+check "it records the latest stable release, which the feed no longer holds" has "$seen" "v0.1.13"
+poll
+check "a second poll starts nothing" is "$(enqueued t3code-release)" 0
+
+new_case recorded-tags
+watches <<'EOF'
+watches:
+  - {name: t3code-tags, repo: pingdotgg/t3code, kind: tag, match: {tag: '^v\d+\.\d+\.\d+$'}, run: h}
+EOF
+mkdir -p "$dir/web/pingdotgg/t3code"
+cp "$here/fixtures/t3code-tags.atom" "$dir/web/pingdotgg/t3code/tags.atom"
+poll
+check "a tag feed parses" is "$(jq '.seen | length' "$RELEASE_WATCH_STATE/t3code-tags.json")" 10
+check "the first poll of a tag feed starts nothing" is "$(enqueued h)" 0
+
+# --- delivery -------------------------------------------------------------------
+
+new_case deliver
+echo "$t3_watch" | watches
+feed pingdotgg/t3code releases v0.1.14-nightly.2 v0.1.14-nightly.1
+latest pingdotgg/t3code v0.1.13
+poll
+check "the first poll starts nothing" is "$(enqueued t3code-release)" 0
+latest pingdotgg/t3code v0.1.14
+feed pingdotgg/t3code releases v0.1.15-nightly.1 v0.1.14 v0.1.14-nightly.2 v0.1.14-nightly.1
+poll
+check "a new stable release starts the handler" is "$(enqueued t3code-release)" 1
+rid=$(release-watch run-id t3code-stable v0.1.14)
+check "with the fixed run ID" grep -q "^enqueue t3code-release $rid$" "$STUB_STATE/dagu.log"
+check "passing the event" is "$(param "$rid" VERSION)" 0.1.14
+check "and the watch's params" is "$(param "$rid" PROJECT)" /workspace/workspaces/devcontainers
+check "with the source" is "$(param "$rid" SOURCE)" feed
+check "a nightly does not start it" bash -c "! grep -q nightly '$STUB_STATE/dagu.log'"
+check "prerelease came from the latest link, not the API" is "$(param "$rid" PRERELEASE)" false
+poll
+check "the next poll does not start it again" is "$(enqueued t3code-release)" 1
+
+new_case duplicate
+echo "$t3_watch" | watches
+feed pingdotgg/t3code releases v0.1.14-nightly.1
+latest pingdotgg/t3code v0.1.13
+poll
+latest pingdotgg/t3code v0.1.14
+touch "$STUB_STATE/exists-$(release-watch run-id t3code-stable v0.1.14)"
+poll
+check "a run ID Dagu already has counts as delivered" is "$rc" 0
+check "and is recorded" is "$(jq -r '.delivered["v0.1.14"]' "$RELEASE_WATCH_STATE/t3code-stable.json")" \
+    "$(release-watch run-id t3code-stable v0.1.14)"
+
+new_case enqueue-fails
+echo "$t3_watch" | watches
+feed pingdotgg/t3code releases v0.1.14-nightly.1
+latest pingdotgg/t3code v0.1.13
+poll
+latest pingdotgg/t3code v0.1.14
+STUB_DAGU_FAIL=1 poll
+check "a failed enqueue fails the poll" is "$rc" 1
+check "and names the watch" has "$out" "failed watches: t3code-stable"
+check "and is not recorded" is "$(jq -r '.seen | index("v0.1.14")' "$RELEASE_WATCH_STATE/t3code-stable.json")" null
+poll
+check "the next poll delivers it" is "$(enqueued t3code-release)" 1
+
+new_case prerelease
+watches <<'EOF'
+watches:
+  - {name: stable, repo: a/b, match: {prerelease: false}, run: h}
+EOF
+feed a/b releases v1.0.0
+poll
+feed a/b releases v1.2.0-rc.1 v1.1.0 v1.0.0
+release a/b v1.1.0 false
+release a/b v1.2.0-rc.1 true
+poll
+check "a release starts the handler" grep -q "^enqueue h $(release-watch run-id stable v1.1.0)$" "$STUB_STATE/dagu.log"
+check "a prerelease does not" is "$(enqueued h)" 1
+feed a/b releases v1.3.0 v1.2.0-rc.1 v1.1.0 v1.0.0
+poll
+check "an unanswered prerelease check fails the poll, so it notifies" is "$rc" 1
+check "and is retried, not recorded" is "$(jq -r '.seen | index("v1.3.0")' "$RELEASE_WATCH_STATE/stable.json")" null
+release a/b v1.3.0 false
+poll
+check "the retry delivers it" is "$(enqueued h)" 2
+
+new_case coalesce
+watches <<'EOF'
+watches:
+  - {name: newest, repo: a/b, match: {tag: '^v'}, coalesce: newest, run: h}
+  - {name: every, repo: a/b, match: {tag: '^v'}, run: g}
+EOF
+feed a/b releases v1.0.0
+poll
+feed a/b releases v1.3.0 v1.10.0 v1.2.0 v1.0.0
+poll
+check "coalesce: newest starts only the newest" is "$(enqueued h)" 1
+check "by version, not feed order" grep -q "^enqueue h $(release-watch run-id newest v1.10.0)$" "$STUB_STATE/dagu.log"
+check "coalesce: all starts each" is "$(enqueued g)" 3
+check "oldest first" is "$(grep '^enqueue g' "$STUB_STATE/dagu.log" | head -n 1)" "enqueue g $(release-watch run-id every v1.2.0)"
+feed a/b releases v1.4.0 v1.3.0 v1.10.0 v1.2.0 v1.0.0
+poll
+check "newest skips what is older than its last delivery" is "$(enqueued h)" 1
+
+new_case pending-rollover
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v'}, run: h}
+EOF
+feed a/b releases v3 v2 v1
+poll
+feed a/b releases v5 v4 v3 v2 v1
+STUB_DAGU_FAIL=1 poll
+check "failed starts are kept pending" is "$(jq -c '[.pending[].event.TAG]' "$RELEASE_WATCH_STATE/w.json")" '["v4","v5"]'
+feed a/b releases v15 v14 v13 v12 v11 v10 v9 v8 v7 v5
+poll
+check "a pending tag that fell off the feed still starts" grep -q "^enqueue h $(release-watch run-id w v4)$" "$STUB_STATE/dagu.log"
+check "and the pending list empties" is "$(jq -c '.pending' "$RELEASE_WATCH_STATE/w.json")" '[]'
+check "with nothing started twice" is "$(sort "$STUB_STATE/dagu.log" | uniq -d | wc -l)" 0
+
+new_case gap
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF
+feed a/b releases n1 v1
+poll
+feed a/b releases n12 n11 n10 n9 n8 n7 n6 n5 n4 n3
+mkdir -p "$dir/api/repos/a/b"
+python3 -I -c '
+import json, sys
+tags = ["n12", "n11", "n10", "n9", "n8", "n7", "n6", "n5", "n4", "n3", "v2", "n2", "n1", "v1"]
+print(json.dumps([{"tag_name": t, "name": t, "html_url": "u/" + t, "published_at": "", "prerelease": False, "draft": False} for t in tags]))
+' >"$dir/api/repos/a/b/releases?per_page=100.json"
+poll
+check "a full feed with nothing seen backfills from the API" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "events found that way say so" is "$(param "$(release-watch run-id w v2)" SOURCE)" api
+rm "$dir/api/repos/a/b/releases?per_page=100.json"
+feed a/b releases m10 m9 m8 m7 m6 m5 m4 m3 m2 m1
+poll
+check "a gap the API cannot close notifies" grep -q "release-watch gap: w" "$STUB_STATE/notify.log"
+
+new_case feed-down
+echo "$t3_watch" | watches
+poll
+check "a missing feed fails the poll" is "$rc" 1
+check "and says which" has "$out" "pingdotgg/t3code/releases.atom: HTTP 404"
+
+new_case dry-run
+echo "$t3_watch" | watches
+feed pingdotgg/t3code releases v0.1.14-nightly.1
+latest pingdotgg/t3code v0.1.13
+poll
+latest pingdotgg/t3code v0.1.14
+poll --dry-run
+check "--dry-run shows the run" has "$out" "would run t3code-release as $(release-watch run-id t3code-stable v0.1.14)"
+check "and starts nothing" is "$(enqueued t3code-release)" 0
+poll
+check "nor records it" is "$(enqueued t3code-release)" 1
+
+new_case replay
+echo "$t3_watch" | watches
+release pingdotgg/t3code v0.1.13 false
+rc=0; out=$(release-watch replay t3code-stable v0.1.13 2>&1) || rc=$?
+check "replay starts the handler" is "$(enqueued t3code-release)" 1
+check "with a new run ID" grep -qE "^enqueue t3code-release $(release-watch run-id t3code-stable v0.1.13)-r[0-9]+$" "$STUB_STATE/dagu.log"
+
+new_case handler-file
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v'}, run: h}
+EOF
+rm "$RELEASE_WATCH_DAGS/h.yml"
+touch "$RELEASE_WATCH_DAGS/h.yaml"
+feed a/b releases v0
+poll
+feed a/b releases v1 v0
+poll
+check "a handler in a .yaml file is enqueued by its path" grep -q "^enqueue h $(release-watch run-id w v1)$" "$STUB_STATE/dagu.log"
+
+new_case handler-missing
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v'}, run: h}
+EOF
+rm "$RELEASE_WATCH_DAGS/h.yml"
+feed a/b releases v0
+poll
+feed a/b releases v1 v0
+poll
+check "a missing handler fails the poll" is "$rc" 1
+check "and names it" has "$out" "no handler DAG h.yml"
+
+new_case webhook-pending
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+rc=0; env STUB_DAGU_FAIL=1 REPO=a/b TAG=v1 PRERELEASE=false DRAFT=false release-watch route >/dev/null 2>&1 || rc=$?
+check "a failed webhook start fails the route" is "$rc" 1
+poll
+check "and the next poll starts it, though the watch has no feed" grep -q "^enqueue h $(release-watch run-id w v1)$" "$STUB_STATE/dagu.log"
+check "once" is "$(enqueued h)" 1
+
+new_case webhook-pending-first
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], match: {tag: '^v'}, run: h}
+EOF
+env STUB_DAGU_FAIL=1 REPO=a/b TAG=v2 PRERELEASE=false DRAFT=false release-watch route >/dev/null 2>&1 || true
+feed a/b releases v2 v1
+poll
+check "the first poll starts a webhook's failed start" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "and only that" is "$(enqueued h)" 1
+
+new_case webhook-gap
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], match: {tag: '^v\d+$'}, run: h}
+EOF
+feed a/b releases v1
+poll
+env REPO=a/b TAG=v12 PRERELEASE=false DRAFT=false release-watch route >/dev/null 2>&1
+feed a/b releases v12 v11 v10 v9 v8 v7 v6 v5 v4 v3
+mkdir -p "$dir/api/repos/a/b"
+python3 -I -c '
+import json
+print(json.dumps([{"tag_name": "v%d" % n, "name": "", "html_url": "", "published_at": "", "prerelease": False, "draft": False} for n in range(12, 0, -1)]))
+' >"$dir/api/repos/a/b/releases?per_page=100.json"
+poll
+check "a webhook delivery does not hide a feed gap" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "the webhook's tag is not started twice" is "$(grep -c "$(release-watch run-id w v12)" "$STUB_STATE/dagu.log")" 1
+
+new_case webhook-first
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], match: {tag: '^v\d+$'}, run: h}
+EOF
+env REPO=a/b TAG=v12 PRERELEASE=false DRAFT=false release-watch route >/dev/null 2>&1
+feed a/b releases v11 v10 v9 v8 v7 v6 v5 v4 v3 v2
+poll
+check "a webhook before the first poll leaves it a first poll" is "$(enqueued h)" 1
+check "with no gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+poll
+check "and the next poll starts nothing" is "$(enqueued h)" 1
+
+new_case backfill-gone
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, run: h, backfill: 1}
+EOF
+check "backfill is no longer a field" bash -c "! release-watch check"
+
+pending() { jq -c '[.pending[].event.TAG]' "$RELEASE_WATCH_STATE/$1.json"; }
+route() { # route TAG [PRERELEASE]: routes a release webhook for a/b, status in rc
+    rc=0; env REPO=a/b TAG="$1" PRERELEASE="${2:-false}" DRAFT=false release-watch route >>"$dir/run.log" 2>&1 || rc=$?
+}
+
+new_case launch-error
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+RELEASE_WATCH_DAGU=/nonexistent/dagu route v1
+check "a Dagu that cannot run fails the route" is "$rc" 1
+check "and keeps the release pending" is "$(pending w)" '["v1"]'
+poll
+check "the next poll starts it" grep -q "^enqueue h $(release-watch run-id w v1)$" "$STUB_STATE/dagu.log"
+
+new_case stale-pending
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], match: {tag: '^v', prerelease: false}, coalesce: newest, run: h}
+EOF
+feed a/b releases v1
+poll
+feed a/b releases v2 v1
+poll
+check "an unanswered prerelease check is pending" is "$(pending w)" '["v2"]'
+route v3
+poll
+check "once a newer release starts, an older pending one is dropped" is "$(pending w)" '[]'
+check "and the poll succeeds" is "$rc" 0
+
+new_case feed-down
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], match: {tag: '^v'}, run: h}
+EOF
+feed a/b releases v1
+poll
+STUB_DAGU_FAIL=1 route v2
+rm "$dir/web/a/b/releases.atom"
+poll
+check "a feed outage fails the poll" is "$rc" 1
+check "but pending releases still start" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+
+new_case pending-merge
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], match: {tag: '^v', prerelease: false}, run: h}
+EOF
+feed a/b releases v1
+poll
+STUB_DAGU_FAIL=1 route v2 false
+feed a/b releases v2 v1
+poll
+check "the feed does not erase what a webhook told a pending release" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "so no API call is needed" is "$rc" 0
+
+new_case pending-order
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v'}, run: h}
+EOF
+feed a/b releases v1
+poll
+feed a/b releases v10 v2 v1
+STUB_DAGU_FAIL=1 poll
+poll
+check "pending releases start oldest first" is "$(head -n 1 "$STUB_STATE/dagu.log")" "enqueue h $(release-watch run-id w v2)"
+
+new_case pending-repointed
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+STUB_DAGU_FAIL=1 route v1
+watches <<'EOF'
+watches:
+  - {name: w, repo: new/repo, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+poll
+check "a repointed watch starts its state over" test ! -e "$RELEASE_WATCH_STATE/w.json"
+check "without starting them" is "$(enqueued h)" 0
+
+new_case pending-late-webhook
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], latest: true, match: {tag: '^v', prerelease: false}, run: h}
+EOF
+feed a/b releases v0
+latest a/b v0
+poll
+latest a/b v1
+STUB_DAGU_FAIL=1 poll
+route v1 true
+check "a late prerelease webhook does not drop a pending stable release" grep -q "^enqueue h $(release-watch run-id w v1)$" "$STUB_STATE/dagu.log"
+
+new_case pending-alert-once
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v'}, run: h}
+EOF
+feed a/b releases v1
+poll
+rm "$RELEASE_WATCH_DAGS/h.yml"
+feed a/b releases v2 v1
+poll
+check "a new failure fails the poll, so it alerts" is "$rc" 1
+poll
+check "the same failure again does not" is "$rc" 0
+check "and the release stays pending" is "$(pending w)" '["v2"]'
+touch "$RELEASE_WATCH_DAGS/h.yml"
+poll
+check "it starts once the handler is back" is "$(enqueued h)" 1
+
+new_case repointed-route
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+STUB_DAGU_FAIL=1 route v1
+watches <<'EOF'
+watches:
+  - {name: w, repo: new/repo, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+env REPO=new/repo TAG=v1 PRERELEASE=false DRAFT=false release-watch route >>"$dir/run.log" 2>&1 || true
+rid=$(release-watch run-id w v1)
+check "a webhook after a repoint starts the new repository's release" is "$(param "$rid" REPO)" new/repo
+
+new_case repointed-run-id
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+route v1
+old=$(release-watch run-id w v1)
+watches <<'EOF'
+watches:
+  - {name: w, repo: new/repo, source: [webhook], match: {tag: '^v'}, run: h}
+EOF
+env REPO=new/repo TAG=v1 PRERELEASE=false DRAFT=false release-watch route >>"$dir/run.log" 2>&1 || true
+check "a repointed watch's release gets a new run ID" bash -c "[ '$old' != '$(release-watch run-id w v1)' ]"
+check "so Dagu starts it" is "$(enqueued h)" 2
+
+new_case truncated-feed
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], match: {tag: '^v'}, run: h}
+EOF
+feed a/b releases v1
+poll
+STUB_DAGU_FAIL=1 route v2
+port=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+python3 -I -c '
+import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(4)
+for _ in range(4):
+    c, _ = s.accept(); c.recv(65536)
+    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n<feed"); c.close()
+' "$port" &
+server=$!
+sleep 0.3
+RELEASE_WATCH_GITHUB="http://127.0.0.1:$port" poll
+kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true
+check "a cut-short feed fails the poll" is "$rc" 1
+check "but pending releases still start" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+
+new_case bad-api-json
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v', prerelease: false}, run: h}
+EOF
+feed a/b releases v1
+poll
+feed a/b releases v2 v1
+mkdir -p "$dir/api/repos/a/b/releases/tags"
+echo 'not json' >"$dir/api/repos/a/b/releases/tags/v2.json"
+poll
+check "malformed API JSON keeps the release pending" is "$(pending w)" '["v2"]'
+
+new_case error-signature
+check "a Dagu warning with a timestamp before the error is ignored" is \
+    "$(python3 -I -B -c '
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("rw", sys.argv[1])
+spec = importlib.util.spec_from_loader("rw", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+a = m.signature("time=2026-11-28T20:00:01Z level=WARN msg=auth.mode\nError: failed to load DAG")
+b = m.signature("time=2026-11-28T20:15:07Z level=WARN msg=auth.mode\nError: failed to load DAG")
+c = m.signature("time=2026-11-28T20:15:07Z level=WARN msg=auth.mode\nError: queue is full")
+print(a == b, a != c)
+' "$root/bin/release-watch")" "True True"
+
+new_case late-metadata
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, source: [feed, webhook], latest: true, match: {tag: '^v'}, run: h}
+EOF
+feed a/b releases x1
+latest a/b x1
+poll
+latest a/b v1
+STUB_DAGU_FAIL=1 poll
+env REPO=a/b TAG=v1 TITLE="Version one" URL=https://example.test/v1 PRERELEASE=false DRAFT=false release-watch route >>"$dir/run.log" 2>&1 || true
+rid=$(release-watch run-id w v1)
+check "a retry uses a title a later webhook supplied" is "$(param "$rid" TITLE)" "Version one"
+check "and its URL" is "$(param "$rid" URL)" https://example.test/v1
+
+new_case mixed-failure-order
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v', prerelease: false}, run: h}
+EOF
+feed a/b releases v1
+poll
+feed a/b releases v10 v2 v1
+release a/b v10 false
+STUB_DAGU_FAIL=1 poll
+check "pending keeps feed order across kinds of failure" is "$(pending w)" '["v2","v10"]'
+
+new_case history-expired
+watches <<'EOF'
+watches:
+  - {name: w, repo: a/b, latest: true, match: {tag: '^v'}, run: h}
+EOF
+feed a/b releases n1
+latest a/b v1
+poll
+latest a/b v2
+poll
+check "the latest link delivers" is "$(enqueued h)" 1
+rm "$STUB_STATE/exists-$(release-watch run-id w v2)"
+jq '.seen -= ["v2"]' "$RELEASE_WATCH_STATE/w.json" >"$dir/st" && mv "$dir/st" "$RELEASE_WATCH_STATE/w.json"
+poll
+check "a delivered tag is not started again after it leaves seen and Dagu's history" is "$(enqueued h)" 1
+
+# --- webhooks -------------------------------------------------------------------
+
+new_case route
+watches <<'EOF'
+watches:
+  - {name: trowel, repo: wyrd-company/trowel, source: [webhook], match: {tag: '^v', prerelease: false}, run: app-release, params: {PIN: trowel_version}}
+  - {name: feed-only, repo: wyrd-company/trowel, run: other}
+EOF
+route() { # route VAR=VALUE...: routes one webhook event
+    rc=0
+    out=$(env REPO=wyrd-company/trowel TITLE=t URL=u PUBLISHED_AT=p PRERELEASE=false DRAFT=false "$@" release-watch route 2>&1) || rc=$?
+}
+route TAG=v1.4.0
+check "a webhook starts the handler" grep -q "^enqueue app-release $(release-watch run-id trowel v1.4.0)$" "$STUB_STATE/dagu.log"
+check "with SOURCE webhook" is "$(param "$(release-watch run-id trowel v1.4.0)" SOURCE)" webhook
+check "and the watch's params" is "$(param "$(release-watch run-id trowel v1.4.0)" PIN)" trowel_version
+check "not feed-only watches" is "$(enqueued other)" 0
+route TAG=v1.4.0
+check "a redelivery starts nothing" is "$(enqueued app-release)" 1
+route TAG=v1.5.0-rc.1 PRERELEASE=true
+check "a prerelease starts nothing" is "$(enqueued app-release)" 1
+route TAG=v1.5.0 DRAFT=true
+check "a draft starts nothing" is "$(enqueued app-release)" 1
+route TAG=v9 REPO=wyrd-company/other
+check "another repository starts nothing" is "$(enqueued app-release)" 1
+route TAG=v1.5.0 REPO=Wyrd-Company/Trowel
+check "the repository matches case-insensitively" is "$(enqueued app-release)" 2
+STUB_DAGU_FAIL=1 route TAG=v1.6.0
+check "a failed enqueue fails the route run" is "$rc" 1
+
+new_case trowel
+watches <<'EOF'
+watches:
+  - {name: a, repo: wyrd-company/trowel, source: [webhook], run: h}
+  - {name: b, repo: wyrd-company/seek, source: [webhook, feed], run: h}
+  - {name: c, repo: boblangley/thing, run: h}
+EOF
+mkdir -p "$dir/trowel/conf.d"
+printf 'subjects: []\n' >"$dir/trowel/config.yml"
+export RELEASE_WATCH_TROWEL_CONFIG="$dir/trowel/config.yml"
+if command -v trowel >/dev/null; then export RELEASE_WATCH_TROWEL=trowel; else export RELEASE_WATCH_TROWEL=true; fi
+rc=0; out=$(release-watch trowel 2>&1) || rc=$?
+snippet="$dir/trowel/conf.d/50-release-watch.yml"
+check "writes the snippet" test -f "$snippet"
+check "one relay per owner with a webhook watch" is "$(grep -c '^  - name: ' "$snippet")" 1
+check "named for the workspace" grep -q 'name: test-release-watch-wyrd-company$' "$snippet"
+check "on release.published" grep -q 'subject: github.wyrd-company.\*.release.published$' "$snippet"
+check "enqueueing the route DAG by path" grep -q -- '- /workflows/main/sub-dags/release-watch-route.yml$' "$snippet"
+if [ "$RELEASE_WATCH_TROWEL" = trowel ]; then
+    check "trowel accepts it" trowel -config "$dir/trowel/config.yml" -validate
+fi
+printf 'subjects: [{name: broken\n' >"$dir/trowel/conf.d/10-broken.yml"
+cp "$snippet" "$dir/before"
+watches <<'EOF'
+watches:
+  - {name: a, repo: other-org/x, source: [webhook], run: h}
+EOF
+rc=0; out=$(release-watch trowel 2>&1) || rc=$?
+if [ "$RELEASE_WATCH_TROWEL" = trowel ]; then
+    check "a configuration that does not validate fails" is "$rc" 1
+    check "and keeps the live snippet" cmp -s "$snippet" "$dir/before"
+fi
+rm "$dir/trowel/conf.d/10-broken.yml"
+watches <<'EOF'
+watches: []
+EOF
+release-watch trowel >/dev/null 2>&1
+check "with no webhook watches it removes the snippet" test ! -e "$snippet"
+
+echo "$checks checks, $failures failed"
+[ "$failures" -eq 0 ]

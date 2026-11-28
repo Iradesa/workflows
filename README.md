@@ -126,7 +126,8 @@ implementation:
 - **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses
   a local T3 Code thread with a fixed automation banner, model options
   (`--option`), reuse by stored ID or exact unsettled title, post-timeout
-  reconciliation, and stripped Git operator environment variables. Prints
+  reconciliation, and stripped Git operator environment variables. A lock
+  per title keeps concurrent callers from starting two threads. Prints
   `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
 
 ## Dagu failure triage
@@ -159,3 +160,36 @@ Tests:
   to verify command-channel delivery for failures, partial successes,
   child-only failures under passing parents, per-DAG overrides, custom
   `handler_on` hooks, and monitor restart catch-up.
+
+## Release watch
+
+A workspace reacts to GitHub releases and tags of any repository it lists in
+`/workflows/local/release-watches.yml`. `release-watch-poll` reads each watch's
+Atom feed on a schedule; webhooks for `wyrd-company` repositories arrive through a
+Trowel snippet that the poll writes and route through `release-watch-route`.
+Either way the watch's handler DAG starts once per tag: its run ID is fixed per
+watch, repository and tag, and Dagu refuses an ID it already has.
+
+Handlers are built from shared steps, each usable from any DAG:
+
+| Sub-DAG | Does |
+| --- | --- |
+| `gh-workflow-run` | Dispatches a GitHub workflow and waits; outputs `CONCLUSION` and `RUN_URL` |
+| `artifact-wait` | Waits for an image, npm version or release asset to exist |
+| `t3-thread-start`, `notify` | The shared helpers above |
+
+[skills/release-watch](skills/release-watch/SKILL.md) covers the watch list, the
+event a handler receives, a handler skeleton, replaying and troubleshooting. Its
+Toha template adds the schedule, the watch list and a wiki page to a workspace:
+
+```sh
+toha apply /workflows/main/skills/release-watch <worktree of workspace/<slug>> --trust
+```
+
+Tests: `tests/release-watch/watch.sh` runs `release-watch` against `file://`
+fixtures (recorded T3 Code feeds and generated ones) with `dagu` and `notify-send`
+stubbed. It covers parsing, first polls, the latest link, prereleases, coalescing,
+the feed gap, failed and duplicate enqueues and their pending retries, replay, webhook routing and
+the Trowel snippet. `tests/reactions/reactions.sh` runs `gh-workflow-run` and
+`artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s
+per-title lock with `t3` stubbed, and dry-runs the release-watch sub-DAGs.

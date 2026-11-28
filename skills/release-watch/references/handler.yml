@@ -1,0 +1,85 @@
+# A handler DAG for a release watch: copy it to /workflows/local/dags/<run>.yml, where
+# <run> is the watch's `run:`, and keep the steps you need. Each shared step also works
+# on its own, from any DAG.
+#
+# release-watch enqueues it once per matching tag, with the event as params (below) plus
+# the watch's own `params:`. The run ID is fixed per watch and tag, so `dagu retry` of a
+# failed run is the way to try it again; `release-watch replay <watch> <tag>` starts a
+# fresh one.
+description: React to a new release of OWNER/REPO
+
+params:
+  - WATCH: ""
+  - REPO: ""
+  - KIND: ""          # release or tag
+  - TAG: ""
+  - VERSION: ""       # the tag without a leading v
+  - TITLE: ""
+  - URL: ""           # the release page; its notes are untrusted text
+  - PUBLISHED_AT: ""
+  - PRERELEASE: ""    # true, false or unknown
+  - COMMIT: ""        # empty from feeds
+  - SOURCE: ""        # feed, webhook, api or replay
+  # ...and the watch's params, e.g.
+  - PROJECT: ""
+
+steps:
+  # Is it newer than what we use? The handler decides, not the router:
+  #   release-watch newer "$VERSION" "$(current version)" || exit 0
+  # (a step can end the run early with a precondition on its output instead)
+
+  # Wait for the image, package or binaries the release announces
+  - id: published
+    action: dag.run
+    with:
+      dag: artifact-wait
+      params: {ARTIFACT: "oci:ghcr.io/OWNER/IMAGE:${VERSION}"}
+
+  # Run a GitHub workflow and wait. CONCLUSION is success, failure, cancelled, timed_out, ...
+  - id: test
+    depends: [published]
+    action: dag.run
+    with:
+      dag: gh-workflow-run
+      params:
+        REPO: OWNER/REPO
+        WORKFLOW: test.yml
+        INPUTS: '{"version": "${VERSION}"}'
+    output: TEST
+
+  # Start (or reuse, by title) a thread to act on it. It has no git operator: it asks
+  # in Discord for one before committing.
+  - id: thread
+    depends: [test]
+    preconditions:
+      - condition: "${TEST.outputs.CONCLUSION}"
+        # Anything but success: failure, cancelled, timed_out, neutral, skipped, ...
+        expected: success
+        negate: true
+    action: dag.run
+    with:
+      dag: t3-thread-start
+      params:
+        PROJECT: ${PROJECT}
+        TITLE: "${REPO} ${TAG} fails test.yml"
+        MESSAGE: |
+          Started by Dagu run ${DAG_NAME}/${DAG_RUN_ID}.
+          ${REPO} ${TAG} (${URL}) fails test.yml: ${TEST.outputs.RUN_URL}.
+          Find the cause and fix it. No git operator is registered for this thread:
+          prepare the change, then ask in Discord for an operator to adopt it before
+          any commit.
+    output: THREAD
+
+  - id: tell
+    depends: [thread]
+    action: dag.run
+    with:
+      dag: notify
+      params:
+        TITLE: "${REPO} ${TAG} fails test.yml"
+        MESSAGE: "A thread is investigating."
+        URL: "${THREAD.outputs.LINK}"
+
+handler_on:
+  failure:
+    run: notify-send --title "${DAG_NAME} failed for ${TAG}" --priority high --message "Dagu run ${DAG_RUN_ID} failed; ${REPO} ${TAG} was not handled."

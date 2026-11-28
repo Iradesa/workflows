@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# dagu stand-in for tests/release-watch/watch.sh. `enqueue --run-id ID ... DAG` logs
+# "enqueue DAG ID" (DAG's file name, without .yml or .yaml) to $STUB_STATE/dagu.log and saves stdin's params as params-ID.json.
+# Like Dagu it refuses an ID it has seen, or one with $STUB_STATE/exists-ID present.
+# STUB_DAGU_FAIL=1 makes every enqueue fail.
+set -euo pipefail
+[ "${1:-}" = enqueue ] || { echo "dagu stub: only enqueue" >&2; exit 2; }
+shift
+rid="" stdin=0 dag=""
+while [ $# -gt 0 ]; do
+    case $1 in
+        --run-id) rid=$2; shift 2 ;;
+        --config) shift 2 ;;
+        --params-stdin) stdin=1; shift ;;
+        *) dag=$(basename "$1"); dag=${dag%.yml}; dag=${dag%.yaml}; shift ;;
+    esac
+done
+[ -n "${STUB_DAGU_FAIL:-}" ] && { echo "Error: queue unavailable" >&2; exit 1; }
+if [ -e "$STUB_STATE/exists-$rid" ]; then
+    echo "Error: dag-run ID $rid already exists" >&2
+    exit 1
+fi
+touch "$STUB_STATE/exists-$rid"
+[ "$stdin" = 1 ] && cat >"$STUB_STATE/params-$rid.json"
+echo "enqueue $dag $rid" >>"$STUB_STATE/dagu.log"

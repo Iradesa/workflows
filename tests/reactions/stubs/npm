@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# npm stand-in for tests/reactions/reactions.sh: `npm view PKG@VER version` prints VER
+# when $STUB_STATE/npm-PKG@VER exists (with / in PKG as _)
+set -euo pipefail
+[ "$1 ${3:-}" = "view version" ] || { echo "npm stub: unexpected $*" >&2; exit 2; }
+[ -e "$STUB_STATE/npm-${2//\//_}" ] && echo "${2##*@}"
+exit 0

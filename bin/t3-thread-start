@@ -16,6 +16,9 @@ Prints `THREAD_ID`, `LINK`, and `CREATED` lines (or JSON with `--json`).
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
+import time
 import json
 import os
 import subprocess
@@ -260,7 +263,18 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def title_lock(title: str):
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    lock_dir = os.path.join(state, "t3-thread-start")
+    os.makedirs(lock_dir, exist_ok=True)
+    digest = hashlib.sha256(title.encode()).hexdigest()[:16]
+    f = open(os.path.join(lock_dir, f"{digest}.lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
 def main(argv: list[str]) -> int:
+    started = time.monotonic()
     args = build_parser().parse_args(argv)
 
     if args.option and (not args.provider or not args.model):
@@ -277,6 +291,10 @@ def main(argv: list[str]) -> int:
 
     prompt = body if args.no_banner or not args.banner else f"{args.banner}\n\n{body}"
     env = sanitized_env(args.strip_git_operator)
+    # Two callers with the same title (concurrent Dagu runs, say) would both find no
+    # thread and both start one: hold a lock per title from the lookup to the start.
+    # Per title alone, since one caller may name the project by path and another by id.
+    held = title_lock(args.title)  # released when the process exits
 
     def handle_reused(existing_thread: dict[str, Any], reused_by: str) -> int:
         if args.retry_failed_turn and existing_thread.get("status", "").lower() in {"failed", "error"}:
@@ -347,6 +365,19 @@ def main(argv: list[str]) -> int:
                 thread_obj = parsed.get("thread") if isinstance(parsed.get("thread"), dict) else parsed
                 norm = normalize_thread(thread_obj)
                 if norm["threadId"]:
+                    # `t3 thread start --json` prints only the id; `thread show` has the link.
+                    # The lookup is optional, so it only uses what is left of --timeout,
+                    # counted from the start: a caller such as triage allows the helper
+                    # little more than that, and must still get the thread id.
+                    left = args.timeout - (time.monotonic() - started)
+                    shown = None
+                    if not norm["link"] and left >= 0.2:
+                        try:
+                            shown = show_thread(norm["threadId"], env=env, timeout=left)
+                        except subprocess.TimeoutExpired:
+                            shown = None
+                        if shown and shown["link"]:
+                            norm["link"] = shown["link"]
                     emit_result(norm, created=True, reused_by=None, as_json=args.as_json)
                     return 0
                 start_err = "t3 thread start succeeded without a threadId"

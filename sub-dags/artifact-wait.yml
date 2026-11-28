@@ -1,0 +1,18 @@
+# Waits until ARTIFACT exists (bin/artifact-wait): oci:REGISTRY/IMAGE:TAG,
+# npm:PACKAGE@VERSION or asset:OWNER/REPO@TAG/NAME. Fails when TIMEOUT_SEC runs out.
+# A release is often announced before its image, package or binaries exist.
+description: Wait for an image, npm version or release asset to be published
+
+params:
+  - ARTIFACT: ""
+  - TIMEOUT_SEC: "1800"
+  - INTERVAL_SEC: "30"
+
+overlap_policy: all
+
+steps:
+  - name: wait
+    env:
+      - ARTIFACT_WAIT_TIMEOUT: ${TIMEOUT_SEC}
+      - ARTIFACT_WAIT_INTERVAL: ${INTERVAL_SEC}
+    run: artifact-wait "$ARTIFACT"

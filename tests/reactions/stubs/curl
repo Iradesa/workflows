@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# curl stand-in for tests/reactions/reactions.sh's artifact-wait cases. Logs each call.
+#   https://REGISTRY/v2/                 prints a Bearer challenge for REGISTRY/token
+#   https://REGISTRY/token?...           prints {"token": "sample-token"}
+#   .../v2/NAME/manifests/TAG            succeeds when $STUB_STATE/oci-NAME_TAG exists
+#   .../releases/download/TAG/NAME       succeeds when $STUB_STATE/asset-NAME exists
+# A file's content, when it is a number, is how many more calls fail first.
+set -euo pipefail
+url="${*: -1}"
+printf 'curl %s\n' "$url" >>"$STUB_STATE/curl.log"
+present() { # FILE: exists, after its countdown runs out
+    [ -e "$1" ] || return 1
+    local n
+    n=$(cat "$1")
+    if [ -n "$n" ] && [ "$n" -gt 0 ]; then echo $((n - 1)) >"$1"; return 1; fi
+}
+case $url in
+    https://*/v2/)
+        host=${url#https://}; host=${host%%/*}
+        printf 'HTTP/2 401\r\nwww-authenticate: Bearer realm="https://%s/token",service="%s"\r\n\r\n' "$host" "$host" ;;
+    https://*/token\?*) echo '{"token":"sample-token"}' ;;
+    */v2/*/manifests/*)
+        rest=${url#*/v2/}; name=${rest%/manifests/*}; tag=${rest##*/}
+        present "$STUB_STATE/oci-${name//\//_}_$tag" || exit 22 ;;
+    */releases/download/*) present "$STUB_STATE/asset-${url##*/}" || exit 22 ;;
+    *) echo "curl stub: unexpected $url" >&2; exit 2 ;;
+esac

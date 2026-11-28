@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Dispatches a GitHub Actions workflow and waits for its run to finish.
+#
+# Usage: gh-workflow-run REPO WORKFLOW [INPUTS_JSON] [REF]
+#   REPO         owner/name; the gh shim mints the App's token for its owner
+#   WORKFLOW     the workflow file name or id, e.g. ci.yml
+#   INPUTS_JSON  workflow_dispatch inputs as a JSON object [{}]
+#   REF          branch or tag to run on [the repository's default branch]
+#
+# Environment: GH_WORKFLOW_RUN_TIMEOUT seconds to wait [3600],
+#              GH_WORKFLOW_RUN_INTERVAL seconds between checks [30]
+#
+# Prints one JSON object on stdout: {"conclusion": ..., "run_url": ...}. The
+# conclusion is GitHub's (success, failure, cancelled, ...) or "timed_out" when
+# the wait ran out. It exits 0 whatever the conclusion, so the caller decides what
+# a failed run means. It exits 1 when the dispatch fails, or when GitHub accepted it
+# but returned no run to follow. In that second case the workflow may be running:
+# retrying the step dispatches it again.
+set -euo pipefail
+
+[ $# -ge 2 ] && [ $# -le 4 ] || { echo "usage: gh-workflow-run REPO WORKFLOW [INPUTS_JSON] [REF]" >&2; exit 2; }
+repo=$1 workflow=$2 inputs=${3:-} ref=${4:-}
+[ -n "$inputs" ] || inputs='{}'
+jq -e 'type == "object"' >/dev/null <<<"$inputs" || { echo "gh-workflow-run: INPUTS_JSON must be a JSON object" >&2; exit 2; }
+timeout=${GH_WORKFLOW_RUN_TIMEOUT:-3600} interval=${GH_WORKFLOW_RUN_INTERVAL:-30}
+
+args=(workflow run "$workflow" --repo "$repo" --json)
+[ -n "$ref" ] && args+=(--ref "$ref")
+if ! out=$(gh "${args[@]}" <<<"$inputs" 2>&1); then
+    echo "gh-workflow-run: dispatch of $workflow on $repo failed: $out" >&2
+    exit 1
+fi
+# gh prints the created run's URL when GitHub returns it. Without it nothing ties a run
+# to this dispatch (another dispatch can start in the same second), so fail rather than
+# report someone else's result.
+run_url=$(grep -oE 'https://github\.com/[^ ]+/actions/runs/[0-9]+' <<<"$out" | head -n 1 || true)
+[ -n "$run_url" ] || { echo "gh-workflow-run: dispatched, but GitHub returned no run to follow: $out" >&2; exit 1; }
+run_id=${run_url##*/}
+echo "gh-workflow-run: $run_url" >&2
+
+deadline=$(( $(date +%s) + timeout ))
+conclusion=timed_out
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    if view=$(gh run view "$run_id" --repo "$repo" --json status,conclusion 2>&1); then
+        if [ "$(jq -r .status <<<"$view")" = completed ]; then
+            conclusion=$(jq -r '.conclusion // "unknown"' <<<"$view")
+            break
+        fi
+    else
+        echo "gh-workflow-run: could not read the run, retrying: $view" >&2
+    fi
+    sleep "$interval"
+done
+echo "gh-workflow-run: $conclusion" >&2
+jq -cn --arg c "$conclusion" --arg u "$run_url" '{conclusion: $c, run_url: $u}'

@@ -1,0 +1,12 @@
+# Polls the feeds in ../release-watches.yml and starts each new match's handler once.
+# The shared sub-DAG does the work: /workflows/main/sub-dags/release-watch-poll.yml.
+# Added by the release-watch template (workflows main, skills/release-watch).
+description: Poll watched GitHub release and tag feeds and start their handlers
+
+schedule: "{{ schedule }}"
+
+steps:
+  - name: poll
+    action: dag.run
+    with:
+      dag: release-watch-poll

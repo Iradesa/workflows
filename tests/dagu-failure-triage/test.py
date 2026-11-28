@@ -51,6 +51,9 @@ with cmd_log.open("a") as fh:
 db = load_db()
 if db.get("sleep_sec", 0) > 0:
     time.sleep(float(db["sleep_sec"]))
+# cmd_sleep: {"list": s, "start": s, "show": s} delays one subcommand
+if args[1:2] and float(db.get("cmd_sleep", {}).get(args[1], 0)) > 0:
+    time.sleep(float(db["cmd_sleep"][args[1]]))
 
 mode = db.get("mode", "ok")
 if mode == "down":
@@ -129,6 +132,9 @@ if args[:2] == ["thread", "start"]:
     if mode == "ambiguous_start":
         print("stream closed unexpectedly", file=sys.stderr)
         sys.exit(1)
+    if db.get("start_id_only"):
+        print(json.dumps({"threadId": tid}))  # as the real `t3 thread start --json`
+        sys.exit(0)
     print(json.dumps(thread))
     sys.exit(0)
 
@@ -802,6 +808,21 @@ class DaguFailureTriageTest(unittest.TestCase):
         st = json.loads((self.triage_state / "state.json").read_text())
         self.assertTrue(st["outage"]["active"])
         self.assertGreater(st["incidents"]["toolchain::slow-t3"]["next_retry_at"], 55_000.0)
+
+    def test_slow_link_lookup_keeps_thread_id_within_budget(self) -> None:
+        # The real `t3 thread start --json` prints only the id, so the helper looks the link
+        # up; a slow lookup must not push it past triage's budget and lose the new thread.
+        self.write_config(command_timeout_sec=3)
+        self.set_t3_db(mode="ok", start_id_only=True, cmd_sleep={"list": 0.6, "start": 0.7, "show": 3})
+        p = self.run_handle(
+            {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": "slow-show", "DAG_RUN_ID": "r1", "ATTEMPT_ID": "a1"},
+            now=60_000.0,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.read_t3_db()["threads"]), 1)
+        self.assertEqual(self.read_ntfy_calls(), [])
+        st = json.loads((self.triage_state / "state.json").read_text())
+        self.assertEqual(st["incidents"]["toolchain::slow-show"]["state"], "open")
 
     def test_t3_outage_ntfy_rate_limit_dual_outage_and_recovery(self) -> None:
         t0 = 30_000.0

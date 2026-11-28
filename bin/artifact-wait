@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Waits until a published artifact exists: a release is often announced before its
+# image, package or binaries are uploaded.
+#
+# Usage: artifact-wait SPEC
+#   oci:REGISTRY/IMAGE:TAG     an image manifest, e.g. oci:ghcr.io/wyrd-company/trowel:1.4.0
+#   npm:PACKAGE@VERSION        a published npm version, e.g. npm:t3@0.1.14
+#   asset:OWNER/REPO@TAG/NAME  a release asset, e.g. asset:wyrd-company/trowel@v1.4.0/trowel_linux_amd64.tar.gz
+#
+# Environment: ARTIFACT_WAIT_TIMEOUT seconds [1800], ARTIFACT_WAIT_INTERVAL seconds [30]
+#
+# Anonymous requests first, so public artifacts need no token; a private release asset
+# falls back to gh, and a private ghcr image to a token from the gh shim.
+# Exits 0 once it exists, 1 when the timeout runs out.
+set -euo pipefail
+
+[ $# -eq 1 ] || { echo "usage: artifact-wait oci:REF | npm:PKG@VER | asset:OWNER/REPO@TAG/NAME" >&2; exit 2; }
+spec=$1
+timeout=${ARTIFACT_WAIT_TIMEOUT:-1800} interval=${ARTIFACT_WAIT_INTERVAL:-30}
+
+oci_exists() { # REGISTRY/NAME:TAG
+    local ref=$1 registry rest name tag token auth=()
+    registry=${ref%%/*} rest=${ref#*/}
+    name=${rest%:*} tag=${rest##*:}
+    [ "$name" != "$rest" ] || { name=$rest tag=latest; }
+    # Registries hand anonymous pull tokens to anyone for public images
+    local challenge
+    challenge=$(curl -sS -o /dev/null -D - "https://$registry/v2/" | tr -d '\r' | grep -i '^www-authenticate:' || true)
+    if [[ $challenge =~ realm=\"([^\"]+)\" ]]; then
+        local realm=${BASH_REMATCH[1]} service=""
+        [[ $challenge =~ service=\"([^\"]+)\" ]] && service=${BASH_REMATCH[1]}
+        token=$(curl -fsS "$realm?service=$service&scope=repository:$name:pull" | jq -r '.token // .access_token // empty' || true)
+        if [ -z "$token" ] && [ "$registry" = ghcr.io ]; then
+            token=$(gh auth token 2>/dev/null | base64 -w0 || true)
+        fi
+        [ -n "$token" ] && auth=(-H "Authorization: Bearer $token")
+    fi
+    curl -fsS -o /dev/null -I "${auth[@]}" \
+        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+        "https://$registry/v2/$name/manifests/$tag"
+}
+npm_exists() { # PKG@VER, the version after the last @ so scoped names work
+    local pkg=${1%@*} ver=${1##*@}
+    [ -n "$(npm view "$pkg@$ver" version 2>/dev/null)" ]
+}
+asset_exists() { # OWNER/REPO@TAG/NAME
+    local repo=${1%%@*} rest=${1#*@}
+    local tag=${rest%/*} name=${rest##*/}
+    curl -fsSIL -o /dev/null "https://github.com/$repo/releases/download/$tag/$name" && return 0
+    gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq -- "$name"
+}
+
+case $spec in
+    oci:*) check=(oci_exists "${spec#oci:}") ;;
+    npm:*@*) check=(npm_exists "${spec#npm:}") ;;
+    asset:*@*/*) check=(asset_exists "${spec#asset:}") ;;
+    *) echo "artifact-wait: unknown artifact $spec" >&2; exit 2 ;;
+esac
+
+deadline=$(( $(date +%s) + timeout ))
+while :; do
+    if "${check[@]}" 2>/dev/null; then
+        echo "artifact-wait: $spec exists"
+        exit 0
+    fi
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    echo "artifact-wait: $spec not there yet" >&2
+    sleep "$interval"
+done
+echo "artifact-wait: $spec did not appear within ${timeout}s" >&2
+exit 1

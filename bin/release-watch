@@ -1,0 +1,880 @@
+#!/usr/bin/env -S python3 -I
+"""Watches GitHub releases and tags and starts a workspace's handler DAG once per match.
+
+Usage:
+  release-watch check                 validate the watch list
+  release-watch poll [--dry-run]      read each feed-sourced watch's Atom feed
+  release-watch route [--dry-run]     route one webhook event, given as env (see below)
+  release-watch replay WATCH TAG      start WATCH's handler for TAG again, with a new run ID
+  release-watch trowel [--dry-run]    write the Trowel snippet for webhook-sourced watches
+  release-watch newer A B             exit 0 when version A is newer than version B
+  release-watch run-id WATCH TAG      print the run ID a delivery of TAG gets (from the watch list)
+
+The watch list is YAML, by default /workflows/local/release-watches.yml; the
+skill skills/release-watch/SKILL.md documents its fields. Each match enqueues
+the watch's handler DAG with a fixed run ID, rw-<watch>-<tag>-<hash>. Dagu refuses
+an ID it already has, so a tag reaches a handler once, whichever source saw it
+first. A tag is recorded as delivered only after Dagu accepts or refuses the ID.
+
+route reads the event from REPO, TAG, TITLE, URL, PUBLISHED_AT, PRERELEASE and
+DRAFT, which the Trowel snippet's transform sets from a release.published webhook.
+
+Environment (defaults in brackets; the tests point them at fixtures):
+  RELEASE_WATCHES        the watch list [/workflows/local/release-watches.yml]
+  RELEASE_WATCH_STATE    state directory [~/.local/state/release-watch]
+  RELEASE_WATCH_DAGS     where handler DAGs are, as <run>.yml or .yaml [/workflows/local/dags]
+  RELEASE_WATCH_GITHUB   GitHub web base, http(s):// or file:// [https://github.com]
+  RELEASE_WATCH_API      GitHub REST base, http(s):// or file:// [https://api.github.com]
+  RELEASE_WATCH_DAGU     dagu binary [dagu]
+  RELEASE_WATCH_DAGU_CONFIG  Dagu config passed to enqueue [/etc/dagu/config.yml]
+  RELEASE_WATCH_TROWEL_CONFIG  Trowel's main config [/etc/trowel/config.yml]
+  RELEASE_WATCH_WORKSPACE  workspace slug for Trowel relay names [$WORKSPACE, else
+                         the workspace/<slug> branch of /workflows/local]
+"""
+
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+ATOM = "{http://www.w3.org/2005/Atom}"
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SOURCES = {"feed", "webhook"}
+KINDS = {"release", "tag"}
+SEEN_LIMIT = 1000
+FEED_SIZE = 10  # GitHub's Atom feeds hold the 10 newest entries
+USER_AGENT = "release-watch (workflows)"
+ROUTE_DAG = "/workflows/main/sub-dags/release-watch-route.yml"
+SNIPPET = "50-release-watch.yml"
+
+
+def env(name, default):
+    return os.environ.get(name) or default
+
+
+def log(msg):
+    print(f"release-watch: {msg}", file=sys.stderr)
+
+
+class Fail(Exception):
+    pass
+
+
+# --- watch list ------------------------------------------------------------
+
+
+def load_watches():
+    path = env("RELEASE_WATCHES", "/workflows/local/release-watches.yml")
+    if not os.path.exists(path):
+        raise Fail(f"no watch list at {path}")
+    out = subprocess.run(["yq", "-o=json", ".", path], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"{path}: {out.stderr.strip()}")
+    doc = json.loads(out.stdout or "null") or {}
+    watches = doc.get("watches") or []
+    if not isinstance(watches, list):
+        raise Fail(f"{path}: watches must be a list")
+    seen, result, errors = set(), [], []
+    for i, raw in enumerate(watches):
+        try:
+            w = normalise(raw)
+        except Fail as e:
+            errors.append(f"watches[{i}]: {e}")
+            continue
+        if w["name"] in seen:
+            errors.append(f"watches[{i}]: duplicate name {w['name']}")
+        seen.add(w["name"])
+        result.append(w)
+    if errors:
+        raise Fail(f"{path}:\n  " + "\n  ".join(errors))
+    return result
+
+
+def normalise(raw):
+    if not isinstance(raw, dict):
+        raise Fail("not a mapping")
+    known = {"name", "repo", "kind", "source", "latest", "match", "coalesce", "run", "params"}
+    extra = set(raw) - known
+    if extra:
+        raise Fail(f"unknown fields {sorted(extra)}")
+    name = str(raw.get("name") or "")
+    if not NAME_RE.match(name):
+        raise Fail(f"name {name!r} must be 1-32 of a-z, 0-9, - and _")
+    repo = str(raw.get("repo") or "")
+    if not REPO_RE.match(repo):
+        raise Fail(f"{name}: repo {repo!r} must be owner/name")
+    kind = raw.get("kind", "release")
+    if kind not in KINDS:
+        raise Fail(f"{name}: kind must be release or tag")
+    source = raw.get("source", ["feed"])
+    source = [source] if isinstance(source, str) else source
+    if not source or not set(source) <= SOURCES:
+        raise Fail(f"{name}: source must list feed and/or webhook")
+    if "webhook" in source and kind != "release":
+        raise Fail(f"{name}: webhook covers releases only; tag watches use feed")
+    match = raw.get("match") or {}
+    if not isinstance(match, dict) or set(match) - {"tag", "exclude", "prerelease"}:
+        raise Fail(f"{name}: match takes tag, exclude and prerelease")
+    try:
+        tag_re = re.compile(match.get("tag") or ".*")
+        excludes = [re.compile(p) for p in (match.get("exclude") or [])]
+    except re.error as e:
+        raise Fail(f"{name}: bad pattern: {e}")
+    prerelease = match.get("prerelease")
+    if prerelease not in (None, True, False):
+        raise Fail(f"{name}: match.prerelease must be true, false or absent")
+    if prerelease is not None and kind != "release":
+        raise Fail(f"{name}: match.prerelease needs kind: release")
+    coalesce = raw.get("coalesce", "all")
+    if coalesce not in ("all", "newest"):
+        raise Fail(f"{name}: coalesce must be all or newest")
+    run = str(raw.get("run") or "")
+    if not re.match(r"^[A-Za-z0-9_.-]+$", run):
+        raise Fail(f"{name}: run must name a handler DAG")
+    params = raw.get("params") or {}
+    if not isinstance(params, dict):
+        raise Fail(f"{name}: params must be a mapping")
+    reserved = set(params) & set(event_keys())
+    if reserved:
+        raise Fail(f"{name}: params may not set event fields {sorted(reserved)}")
+    return {
+        "name": name, "repo": repo, "kind": kind, "source": source,
+        "latest": bool(raw.get("latest", False)) and kind == "release",
+        "tag_re": tag_re, "excludes": excludes, "prerelease": prerelease,
+        "coalesce": coalesce, "run": run,
+        "params": {str(k): "" if v is None else str(v) for k, v in params.items()},
+    }
+
+
+def event_keys():
+    return ["WATCH", "REPO", "KIND", "TAG", "VERSION", "TITLE", "URL", "PUBLISHED_AT", "PRERELEASE", "COMMIT", "SOURCE"]
+
+
+def matches(w, ev):
+    """Whether event ev passes w's filters, prerelease aside."""
+    if not w["tag_re"].search(ev["TAG"]):
+        return False
+    return not any(p.search(ev["TAG"]) or p.search(ev.get("TITLE", "")) for p in w["excludes"])
+
+
+# --- versions --------------------------------------------------------------
+
+
+def version_key(v):
+    v = v[1:] if v[:1] in "vV" and v[1:2].isdigit() else v
+    v = v.split("+", 1)[0]
+    main, _, pre = v.partition("-")
+    nums = []
+    for part in re.split(r"[.]", main):
+        m = re.match(r"^(\d+)(.*)$", part)
+        nums.append((int(m.group(1)), m.group(2)) if m else (-1, part))
+    pre_key = []
+    for ident in pre.split(".") if pre else []:
+        pre_key.append((0, int(ident), "") if ident.isdigit() else (1, 0, ident))
+    # A release sorts after any of its prereleases
+    return (nums, 1 if not pre else 0, pre_key)
+
+
+def newer(a, b):
+    ka, kb = version_key(a), version_key(b)
+    width = max(len(ka[0]), len(kb[0]))
+    pad = lambda n: n + [(0, "")] * (width - len(n))
+    return (pad(ka[0]), ka[1], ka[2]) > (pad(kb[0]), kb[1], kb[2])
+
+
+def strip_v(tag):
+    return tag[1:] if tag[:1] in "vV" and tag[1:2].isdigit() else tag
+
+
+# --- fetching --------------------------------------------------------------
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def fetch(url, follow=True):
+    """Returns (status, body, location). file:// reads a fixture; a file named
+    <path>.location stands in for a redirect."""
+    if url.startswith("file://"):
+        path = urllib.parse.unquote(url[len("file://"):])
+        if os.path.exists(path + ".location"):
+            return 302, b"", open(path + ".location").read().strip()
+        if not os.path.exists(path):
+            return 404, b"", None
+        return 200, open(path, "rb").read(), None
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    opener = urllib.request.build_opener() if follow else urllib.request.build_opener(NoRedirect)
+    try:
+        with opener.open(req, timeout=30) as r:
+            return r.status, r.read(), None
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read() if e.fp else b""
+        except (http.client.HTTPException, OSError):
+            body = b""
+        return e.code, body, e.headers.get("Location")
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+        # HTTPException covers a body cut short (IncompleteRead)
+        raise Fail(f"{url}: {e!r}")
+
+
+def github(path):
+    return env("RELEASE_WATCH_GITHUB", "https://github.com").rstrip("/") + path
+
+
+def api_json(path):
+    url = env("RELEASE_WATCH_API", "https://api.github.com").rstrip("/") + path
+    if url.startswith("file://"):
+        url += ".json"
+    status, body, _ = fetch(url)
+    if status == 404:
+        return None
+    if status != 200:
+        raise Fail(f"{url}: HTTP {status}")
+    try:
+        return json.loads(body)
+    except ValueError as e:
+        raise Fail(f"{url}: not JSON: {e}")
+
+
+def read_feed(w):
+    url = github(f"/{w['repo']}/{'releases' if w['kind'] == 'release' else 'tags'}.atom")
+    status, body, _ = fetch(url)
+    if status != 200:
+        raise Fail(f"{url}: HTTP {status}")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as e:
+        raise Fail(f"{url}: not an Atom feed: {e}")
+    entries = []
+    for e in root.findall(f"{ATOM}entry"):
+        ident = e.findtext(f"{ATOM}id") or ""
+        m = re.search(r"Repository/\d+/(.+)$", ident)
+        link = e.find(f"{ATOM}link")
+        href = link.get("href") if link is not None else ""
+        if m:
+            tag = m.group(1)
+        else:
+            tag = urllib.parse.unquote(href.rsplit("/tag/", 1)[-1]) if "/tag/" in href else ""
+        if not tag:
+            continue
+        entries.append(event(w, tag, title=(e.findtext(f"{ATOM}title") or "").strip(), url=href,
+                             published=e.findtext(f"{ATOM}updated") or "", source="feed"))
+    return entries  # newest first, as GitHub orders them
+
+
+def latest_tag(w):
+    status, _, location = fetch(github(f"/{w['repo']}/releases/latest"), follow=False)
+    if status in (301, 302, 303, 307, 308) and location and "/releases/tag/" in location:
+        return urllib.parse.unquote(location.rsplit("/releases/tag/", 1)[1])
+    if status == 404:
+        return None  # no release yet
+    raise Fail(f"{w['repo']}: /releases/latest gave HTTP {status}")
+
+
+def api_list(w):
+    """The newest 100 releases or tags from the REST API, newest first."""
+    if w["kind"] == "release":
+        items = api_json(f"/repos/{w['repo']}/releases?per_page=100") or []
+        if not isinstance(items, list) or not all(isinstance(r, dict) and "tag_name" in r for r in items):
+            raise Fail(f"{w['repo']}: unexpected releases listing")
+        return [event(w, r["tag_name"], title=r.get("name") or "", url=r.get("html_url", ""),
+                      published=r.get("published_at") or "", prerelease=r.get("prerelease"),
+                      source="api") for r in items if not r.get("draft")]
+    items = api_json(f"/repos/{w['repo']}/tags?per_page=100") or []
+    if not isinstance(items, list) or not all(isinstance(t, dict) and "name" in t for t in items):
+        raise Fail(f"{w['repo']}: unexpected tags listing")
+    return [event(w, t["name"], url=github(f"/{w['repo']}/releases/tag/{t['name']}"),
+                  commit=(t.get("commit") or {}).get("sha", ""), source="api") for t in items]
+
+
+def is_prerelease(w, tag):
+    r = api_json(f"/repos/{w['repo']}/releases/tags/{urllib.parse.quote(tag, safe='')}")
+    if r is None:
+        raise Fail(f"{w['repo']}: no release for tag {tag}")
+    if not isinstance(r, dict) or not isinstance(r.get("prerelease"), bool):
+        raise Fail(f"{w['repo']}: the release for {tag} has no prerelease flag")
+    return r["prerelease"]
+
+
+def event(w, tag, title="", url="", published="", prerelease=None, commit="", source=""):
+    return {
+        "WATCH": w["name"], "REPO": w["repo"], "KIND": w["kind"], "TAG": tag,
+        "VERSION": strip_v(tag), "TITLE": title, "URL": url,  # defaults are filled at delivery
+        "PUBLISHED_AT": published,
+        "PRERELEASE": "unknown" if prerelease is None else ("true" if prerelease else "false"),
+        "COMMIT": commit, "SOURCE": source,
+    }
+
+
+# --- state -----------------------------------------------------------------
+
+
+def state_dir():
+    d = env("RELEASE_WATCH_STATE", os.path.expanduser("~/.local/state/release-watch"))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def lock():
+    f = open(os.path.join(state_dir(), ".lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def load_state(name):
+    path = os.path.join(state_dir(), f"{name}.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def watch_state(w, dry_run):
+    """w's state, started over when the watch now follows another repository: what was
+    seen, delivered or pending there says nothing about this one."""
+    st = load_state(w["name"])
+    if st and st.get("repo", w["repo"]).lower() != w["repo"].lower():
+        log(f"{w['name']}: now follows {w['repo']}, not {st['repo']}; starting its state over")
+        st = None
+        if not dry_run:
+            os.remove(os.path.join(state_dir(), f"{w['name']}.json"))
+    return st
+
+
+def save_state(name, st):
+    st["seen"] = st["seen"][-SEEN_LIMIT:]
+    path = os.path.join(state_dir(), f"{name}.json")
+    fd, tmp = tempfile.mkstemp(dir=state_dir(), prefix=f".{name}.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def mark_seen(st, tag):
+    if tag not in st["seen"]:
+        st["seen"].append(tag)
+
+
+# --- delivery --------------------------------------------------------------
+
+
+RUN_ID_MAX = 63  # Dagu rejects longer run IDs
+REPLAY_SUFFIX = 12  # "-r" and a 10-digit Unix time
+
+
+def run_id(w, tag):
+    """rw-<watch>-<tag>-<hash>, short enough that a replay suffix still fits Dagu's limit.
+    The tag part is cut to fit. The hash covers the watch, its repository and the whole
+    tag, so a watch repointed at another repository never reuses an old run's ID."""
+    watch = w["name"]
+    digest = hashlib.sha256(f"{watch}\0{w['repo'].lower()}\0{tag}".encode()).hexdigest()[:8]
+    budget = RUN_ID_MAX - REPLAY_SUFFIX - len(f"rw-{watch}--{digest}")
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", tag)[:max(budget, 0)]
+    return f"rw-{watch}-{safe}-{digest}" if safe else f"rw-{watch}-{digest}"
+
+
+def handler(w):
+    """The handler DAG's file: enqueue looks a bare name up only as <name>.yaml."""
+    dags = env("RELEASE_WATCH_DAGS", "/workflows/local/dags")
+    for suffix in (".yml", ".yaml"):
+        path = os.path.join(dags, w["run"] + suffix)
+        if os.path.isfile(path):
+            return path
+    raise Fail(f"{w['name']}: no handler DAG {w['run']}.yml in {dags}")
+
+
+def signature(text):
+    """A failure's stable part, so the same failure is recognised as seen: the last line
+    that names an error (Dagu logs warnings before it), with times and long hex removed."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    errs = [l for l in lines if re.search(r"(?i)\berror\b", l)]
+    line = (errs or lines or [""])[-1]
+    line = re.sub(r"\d{4}-\d\d-\d\d[T ][\d:.]+(Z|[+-]\d\d:?\d\d)?", "<time>", line)
+    line = re.sub(r"\b\d\d:\d\d:\d\d(\.\d+)?\b", "<time>", line)
+    return re.sub(r"\b[0-9a-f]{12,}\b", "<id>", line)
+
+
+def deliver(w, ev, dry_run, rid=None):
+    """Enqueues w's handler for ev. Returns (ok, error): ok when Dagu accepted the run or
+    already had it."""
+    rid = rid or run_id(w, ev["TAG"])
+    try:
+        dag = handler(w)
+    except Fail as e:
+        log(str(e))
+        return False, str(e)
+    params = dict(w["params"])
+    params.update(ev)
+    # Unobserved title and URL stay empty in the event, so a later observation can fill them
+    params["TITLE"] = params["TITLE"] or ev["TAG"]
+    params["URL"] = params["URL"] or github(f"/{ev['REPO']}/releases/tag/{ev['TAG']}")
+    if dry_run:
+        print(f"would run {w['run']} as {rid}: {json.dumps(params, sort_keys=True)}")
+        return True, ""
+    cmd = [env("RELEASE_WATCH_DAGU", "dagu"), "enqueue", "--config",
+           env("RELEASE_WATCH_DAGU_CONFIG", "/etc/dagu/config.yml"),
+           "--run-id", rid, "--params-stdin", dag]
+    try:
+        out = subprocess.run(cmd, input=json.dumps(params), capture_output=True, text=True)
+    except OSError as e:
+        log(f"{w['name']}: cannot run Dagu to enqueue {ev['TAG']}: {e}")
+        return False, f"cannot run Dagu: {e.strerror or e}"
+    text = (out.stdout + out.stderr).strip()
+    if out.returncode == 0:
+        print(f"{w['name']}: {ev['TAG']} -> {w['run']} ({rid})")
+        return True, ""
+    if "already exists" in text:
+        print(f"{w['name']}: {ev['TAG']} already delivered as {rid}")
+        return True, ""
+    log(f"{w['name']}: enqueue of {w['run']} for {ev['TAG']} failed: {text}")
+    return False, f"enqueue failed: {signature(text) or out.returncode}"
+
+
+def newest_delivered(st):
+    delivered = list((st or {}).get("delivered", {}))
+    if not delivered:
+        return None
+    newest = delivered[0]
+    for t in delivered[1:]:
+        if newer(t, newest):
+            newest = t
+    return newest
+
+
+def select(w, st, candidates):
+    """Splits candidates (oldest first) into those to deliver and those only to record.
+    Returns (deliver, record, retry): retry ones are (event, error) pairs kept pending."""
+    todo, record, retry = [], [], []
+    # With coalesce: newest, nothing older than the newest delivery can start, so do not
+    # spend an API call, or keep a retry alive, on one
+    floor = newest_delivered(st) if w["coalesce"] == "newest" else None
+    for ev in candidates:
+        if not matches(w, ev) or (floor and not newer(ev["TAG"], floor)):
+            record.append(ev)
+            continue
+        if w["prerelease"] is not None and ev["PRERELEASE"] == "unknown":
+            try:
+                ev["PRERELEASE"] = "true" if is_prerelease(w, ev["TAG"]) else "false"
+            except Fail as e:
+                log(f"{w['name']}: cannot tell whether {ev['TAG']} is a prerelease, retrying next poll: {e}")
+                retry.append((ev, f"prerelease check failed: {e}"))
+                continue
+        if w["prerelease"] is not None and (ev["PRERELEASE"] == "true") != w["prerelease"]:
+            record.append(ev)
+            continue
+        todo.append(ev)
+    if w["coalesce"] == "newest" and len(todo) > 1:
+        best = todo[0]
+        for ev in todo[1:]:
+            if not newer(best["TAG"], ev["TAG"]):
+                best = ev
+        record += [ev for ev in todo if ev is not best]
+        todo = [best]
+    return todo, record, retry
+
+
+# --- pending ---------------------------------------------------------------
+#
+# st["pending"] is a list, oldest first, of {"event": ..., "error": ...}: tags chosen
+# to start whose enqueue failed, or whose prerelease check could not be answered. Every
+# poll retries them first, whether or not the feed still holds them.
+
+
+def pending_tags(st):
+    return {p["event"]["TAG"] for p in st.get("pending", [])}
+
+
+def merge(old, new):
+    """old, with the fields it does not know filled from new. What a pending event already
+    knew decided that it should start; a later, partial observation does not undo it."""
+    out = dict(old)
+    for k, v in new.items():
+        if out.get(k) in (None, "", "unknown") and v not in ("", "unknown"):
+            out[k] = v
+    return out
+
+
+def waiting(w, st, fresh=None):
+    """The pending events to retry, merged with this poll's observations of the same tags.
+    Events saved for another repository (the watch was repointed) are dropped."""
+    fresh = fresh or {}
+    keep, out = [], []
+    for p in st.get("pending", []):
+        ev = p["event"]
+        if ev["TAG"] in st["delivered"]:
+            continue
+        if ev["REPO"].lower() != w["repo"].lower():
+            log(f"{w['name']}: dropping pending {ev['REPO']} {ev['TAG']}: the watch now follows {w['repo']}")
+            continue
+        keep.append(p)
+        out.append(merge(ev, fresh[ev["TAG"]]) if ev["TAG"] in fresh else ev)
+    st["pending"] = keep
+    return out
+
+
+def apply(w, st, todo, record, retry, dry_run, order=None):
+    """Records, delivers, and keeps what failed pending. Returns False when something
+    failed in a way not reported before, so a failure that repeats alerts once."""
+    old = {p["event"]["TAG"]: p for p in st.get("pending", [])}
+    failed = []  # (event, error)
+    for ev in record:
+        mark_seen(st, ev["TAG"])
+    for ev in todo:
+        ok, err = deliver(w, ev, dry_run)
+        if ok:
+            mark_seen(st, ev["TAG"])
+            st["delivered"][ev["TAG"]] = run_id(w, ev["TAG"])
+        else:
+            failed.append((ev, err))
+    failed += retry
+    if order:  # the candidates' order, oldest first, whichever stage each failed at
+        pos = {t: i for i, t in enumerate(order)}
+        failed.sort(key=lambda f: pos.get(f[0]["TAG"], len(pos)))
+    done = {ev["TAG"] for ev in todo + record} - {ev["TAG"] for ev, _ in failed}
+    fails = {ev["TAG"]: (ev, err) for ev, err in failed}
+    pending = []
+    for p in st.get("pending", []):  # keep the order; a retried entry stays in place
+        t = p["event"]["TAG"]
+        if t in done:
+            continue
+        if t in fails:
+            ev, err = fails.pop(t)
+            p = {"event": ev, "error": err}
+        pending.append(p)
+    for ev, err in failed:  # new ones, oldest first
+        if ev["TAG"] in fails:
+            pending.append({"event": ev, "error": err})
+    st["pending"] = pending
+    for ev, err in failed:
+        if ev["TAG"] in old and old[ev["TAG"]].get("error") == err:
+            log(f"{w['name']}: {ev['TAG']} still pending: {err} (alerted before)")
+    return all(ev["TAG"] in old and old[ev["TAG"]].get("error") == err for ev, err in failed)
+
+
+def notify(title, message, url=""):
+    cmd = ["notify-send", "--title", title]
+    if url:
+        cmd += ["--url", url]
+    try:
+        subprocess.run(cmd + ["--message", message], check=False)
+    except FileNotFoundError:
+        log("notify-send is not on PATH")
+
+
+# --- commands --------------------------------------------------------------
+
+
+def cmd_poll(dry_run):
+    watches = load_watches()
+    held = lock()
+    failed = []
+    for w in watches:
+        try:
+            if not (poll_one(w, dry_run) if "feed" in w["source"] else retry_pending(w, dry_run)):
+                failed.append(w["name"])
+        except Fail as e:
+            log(f"{w['name']}: {e}")
+            failed.append(w["name"])
+        except Exception as e:  # a bug for one watch must not stop the others
+            log(f"{w['name']}: unexpected {e!r}")
+            failed.append(w["name"])
+    held.close()
+    if failed:
+        raise Fail(f"failed watches: {', '.join(failed)}")
+
+
+def poll_one(w, dry_run):
+    try:
+        feed = read_feed(w)
+        latest = latest_tag(w) if w["latest"] else None
+    except Fail:
+        # The feed is down: still retry what is pending, then report the feed's error
+        retry_pending(w, dry_run)
+        raise
+    st = watch_state(w, dry_run) or {"repo": w["repo"], "seen": [], "delivered": {}}
+    st.setdefault("pending", [])
+    # The first feed poll records what is there and starts nothing new. A webhook may have
+    # saved state before it, but only a feed poll writes the checkpoint.
+    first = "feed" not in st
+    # Seen anywhere, or delivered: delivered outlives the bounded seen list and Dagu's history
+    seen = set(st["seen"]) | set(st["delivered"])
+    # The tags the feed held at the last poll. Webhook deliveries do not count, so they
+    # cannot hide entries that fell off the feed.
+    checkpoint = set(st.get("feed", []))
+
+    candidates = list(reversed(feed))  # oldest first
+    if latest:
+        # GitHub's latest release is never a prerelease, which saves an API call
+        for ev in candidates:
+            if ev["TAG"] == latest:
+                ev["PRERELEASE"] = "false"
+        if latest not in {e["TAG"] for e in feed}:
+            # Stable releases fall off a noisy feed; the latest link still names them.
+            candidates.append(event(w, latest, prerelease=False, source="feed"))
+
+    if not first and len(feed) >= FEED_SIZE and not checkpoint & {e["TAG"] for e in feed}:
+        candidates = backfill_gap(w, checkpoint, candidates)
+
+    held = pending_tags(st)
+    new = [ev for ev in candidates if ev["TAG"] not in seen and ev["TAG"] not in held]
+    retrying = waiting(w, st, {ev["TAG"]: ev for ev in candidates})
+    if first:
+        log(f"{w['name']}: first poll, recording {len(new)} entries")
+        todo, record, retry = select(w, st, retrying)
+        record += new
+    else:
+        todo, record, retry = select(w, st, retrying + new)
+    ok = apply(w, st, todo, record, retry, dry_run, [ev["TAG"] for ev in retrying + new])
+    st["feed"] = [e["TAG"] for e in feed]
+    if not dry_run:
+        save_state(w["name"], st)
+    return ok
+
+
+def retry_pending(w, dry_run):
+    """Retries a watch's pending events alone: a webhook-only watch, or a feed that is down."""
+    st = watch_state(w, dry_run)
+    if not st or not st.get("pending"):
+        return True
+    todo, record, retry = select(w, st, waiting(w, st))
+    ok = apply(w, st, todo, record, retry, dry_run)
+    if not dry_run:
+        save_state(w["name"], st)
+    return ok
+
+
+def backfill_gap(w, seen, candidates):
+    """Nothing the feed held at the last poll is in it now, so entries may have fallen off it.
+    seen is that checkpoint."""
+    log(f"{w['name']}: no entry from the last poll is still in the feed; backfilling from the API")
+    try:
+        listed = api_list(w)
+    except Fail as e:
+        notify(f"release-watch gap: {w['name']}",
+               f"{w['repo']}: entries may have been missed and the API backfill failed: {e}",
+               github(f"/{w['repo']}/{'releases' if w['kind'] == 'release' else 'tags'}"))
+        return candidates
+    older = []
+    for ev in listed:  # newest first
+        if ev["TAG"] in seen:
+            break
+        older.append(ev)
+    else:
+        notify(f"release-watch gap: {w['name']}",
+               f"{w['repo']}: more than {len(listed)} new entries since the last poll; older ones were not checked")
+    have = {e["TAG"] for e in candidates}
+    extra = [ev for ev in reversed(older) if ev["TAG"] not in have]
+    # API events carry the prerelease flag the feed lacks, so prefer them
+    by_tag = {ev["TAG"]: ev for ev in older}
+    return extra + [by_tag.get(ev["TAG"], ev) for ev in candidates]
+
+
+def cmd_route(dry_run):
+    repo = os.environ.get("REPO", "")
+    tag = os.environ.get("TAG", "")
+    if not repo or not tag:
+        raise Fail("route needs REPO and TAG")
+    if os.environ.get("DRAFT") == "true":
+        print(f"{repo} {tag}: draft, ignored")
+        return
+    pre = os.environ.get("PRERELEASE", "")
+    watches = [w for w in load_watches()
+               if "webhook" in w["source"] and w["repo"].lower() == repo.lower()]
+    if not watches:
+        print(f"{repo} {tag}: no webhook watch")
+        return
+    held = lock()
+    ok = True
+    for w in watches:
+        st = watch_state(w, dry_run) or {"repo": w["repo"], "seen": [], "delivered": {}}
+        ev = event(w, tag, title=os.environ.get("TITLE", ""), url=os.environ.get("URL", ""),
+                   published=os.environ.get("PUBLISHED_AT", ""),
+                   prerelease=None if pre not in ("true", "false") else pre == "true", source="webhook")
+        if tag in st["delivered"]:
+            print(f"{w['name']}: {tag} already delivered")
+            continue
+        for p in st.setdefault("pending", []):
+            if p["event"]["TAG"] == tag:
+                # Already chosen to start; this observation only fills what it did not know
+                ev = merge(p["event"], ev)
+                break
+        todo, record, retry = select(w, st, [ev])
+        ok = apply(w, st, todo, record, retry, dry_run) and ok
+        if record:
+            print(f"{w['name']}: {tag} does not match")
+        if not dry_run:
+            save_state(w["name"], st)
+    held.close()
+    if not ok:
+        raise Fail(f"{repo} {tag}: delivery failed")
+
+
+def cmd_replay(name, tag):
+    ws = {w["name"]: w for w in load_watches()}
+    if name not in ws:
+        raise Fail(f"no watch named {name}")
+    w = ws[name]
+    ev = None
+    if w["kind"] == "release":
+        try:
+            r = api_json(f"/repos/{w['repo']}/releases/tags/{urllib.parse.quote(tag, safe='')}")
+            if r:
+                ev = event(w, tag, title=r.get("name") or "", url=r.get("html_url", ""),
+                           published=r.get("published_at") or "", prerelease=r.get("prerelease"),
+                           source="api")
+        except Fail as e:
+            log(f"cannot read the release, replaying with the tag alone: {e}")
+    ev = ev or event(w, tag, source="replay")
+    rid = f"{run_id(w, tag)}-r{int(time.time())}"
+    ok, err = deliver(w, ev, False, rid)
+    if not ok:
+        raise Fail(err)
+
+
+def workspace_slug():
+    if os.environ.get("RELEASE_WATCH_WORKSPACE"):
+        return os.environ["RELEASE_WATCH_WORKSPACE"]
+    if os.environ.get("WORKSPACE"):
+        return os.environ["WORKSPACE"]
+    out = subprocess.run(["git", "-C", "/workflows/local", "branch", "--show-current"],
+                         capture_output=True, text=True)
+    branch = out.stdout.strip()
+    if branch.startswith("workspace/"):
+        return branch[len("workspace/"):]
+    raise Fail("cannot tell the workspace slug; set RELEASE_WATCH_WORKSPACE")
+
+
+def snippet_text(owners, slug):
+    lines = [
+        "# Written by `release-watch trowel` (workflows repo, main, bin/release-watch) from",
+        "# /workflows/local/release-watches.yml. Do not edit: each poll rewrites it.",
+        "#",
+        "# One relay per owner with a webhook-sourced watch. The route DAG matches the repository",
+        "# against the watch list; the transform keeps only the fields it needs, well under",
+        "# Dagu's 1 MiB parameter limit. Settings follow the workspace-update relays in config.yml.",
+        "subjects:",
+    ]
+    for owner in owners:
+        safe = re.sub(r"[^a-z0-9-]", "-", owner.lower())
+        lines += [
+            f"  - name: {slug}-release-watch-{safe}",
+            f"    subject: github.{owner}.*.release.published",
+            "    transform:",
+            "      payload: >-",
+            "        {\"REPO\": payload.repository.full_name, \"TAG\": payload.release.tag_name,",
+            "        \"TITLE\": payload.release.name ? payload.release.name : \"\",",
+            "        \"URL\": payload.release.html_url, \"PUBLISHED_AT\": payload.release.published_at,",
+            "        \"PRERELEASE\": $string(payload.release.prerelease),",
+            "        \"DRAFT\": $string(payload.release.draft)}",
+            "    consumer:",
+            "      deliver_policy: new",
+            "      backoff: [1m, 5m, 15m, 30m]",
+            "    destinations:",
+            "      - name: dagu",
+            "        command:",
+            "          argv:",
+            "            - /usr/local/bin/dagu",
+            "            - enqueue",
+            "            - --config",
+            "            - /etc/dagu/config.yml",
+            "            - --params-stdin",
+            f"            - {ROUTE_DAG}",
+            "          timeout: 20s",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_trowel(dry_run):
+    owners = sorted({w["repo"].split("/")[0] for w in load_watches() if "webhook" in w["source"]})
+    config = env("RELEASE_WATCH_TROWEL_CONFIG", "/etc/trowel/config.yml")
+    confd = os.path.join(os.path.dirname(config), "conf.d")
+    target = os.path.join(confd, SNIPPET)
+    if not owners:
+        if os.path.exists(target):
+            if dry_run:
+                print(f"would remove {target}")
+            else:
+                os.remove(target)
+                print(f"removed {target}: no webhook watches")
+        return
+    text = snippet_text(owners, workspace_slug())
+    if os.path.exists(target) and open(target).read() == text:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        # Validate the whole configuration as it would be, since one bad snippet stops every relay
+        shutil.copy(config, os.path.join(tmp, "config.yml"))
+        os.mkdir(os.path.join(tmp, "conf.d"))
+        if os.path.isdir(confd):
+            for f in os.listdir(confd):
+                if f != SNIPPET and not f.startswith(".") and f.endswith((".yml", ".yaml")):
+                    shutil.copy(os.path.join(confd, f), os.path.join(tmp, "conf.d", f))
+        with open(os.path.join(tmp, "conf.d", SNIPPET), "w") as f:
+            f.write(text)
+        out = subprocess.run([env("RELEASE_WATCH_TROWEL", "trowel"), "-config",
+                              os.path.join(tmp, "config.yml"), "-validate"],
+                             capture_output=True, text=True)
+        if out.returncode != 0:
+            raise Fail(f"the Trowel snippet does not validate, live one kept: {(out.stdout + out.stderr).strip()}")
+    if dry_run:
+        print(text, end="")
+        return
+    fd, tmp = tempfile.mkstemp(dir=confd, prefix=".release-watch.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+    print(f"wrote {target} for {', '.join(owners)}")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    dry = "--dry-run" in rest
+    rest = [a for a in rest if a != "--dry-run"]
+    try:
+        if cmd == "check":
+            ws = load_watches()
+            print(f"{len(ws)} watches ok")
+        elif cmd == "poll":
+            cmd_poll(dry)
+        elif cmd == "route":
+            cmd_route(dry)
+        elif cmd == "replay" and len(rest) == 2:
+            cmd_replay(*rest)
+        elif cmd == "trowel":
+            cmd_trowel(dry)
+        elif cmd == "newer" and len(rest) == 2:
+            return 0 if newer(*rest) else 1
+        elif cmd == "run-id" and len(rest) == 2:
+            ws = {w["name"]: w for w in load_watches()}
+            if rest[0] not in ws:
+                raise Fail(f"no watch named {rest[0]}")
+            print(run_id(ws[rest[0]], rest[1]))
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except Fail as e:
+        log(str(e))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

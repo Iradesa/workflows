@@ -1,0 +1,27 @@
+# Polls the GitHub Atom feeds of this workspace's feed-sourced watches
+# (/workflows/local/release-watches.yml) and starts each new match's handler DAG once,
+# then rewrites the Trowel snippet for its webhook-sourced watches. See bin/release-watch
+# and skills/release-watch.
+#
+# A workspace schedules it from a local DAG, which the skill's Toha template adds:
+#   schedule: "*/15 * * * *"
+#   steps: [{action: dag.run, with: {dag: release-watch-poll}}]
+description: Poll watched GitHub release and tag feeds and start their handlers
+
+params:
+  - WATCHES: /workflows/local/release-watches.yml
+
+timeout_sec: 600
+
+env:
+  - RELEASE_WATCHES: ${WATCHES}
+
+steps:
+  - name: poll
+    run: release-watch poll
+  - name: trowel
+    run: release-watch trowel
+
+handler_on:
+  failure:
+    run: notify-send --title "release-watch-poll failed" --priority high --message "A release watch in this workspace failed (Dagu run ${DAG_RUN_ID}); releases may be missed. See the run's log."

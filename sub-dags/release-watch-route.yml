@@ -1,0 +1,31 @@
+# Routes one release.published webhook to this workspace's webhook-sourced watches
+# (bin/release-watch route). The Trowel snippet that release-watch-poll writes,
+# /etc/trowel/conf.d/50-release-watch.yml, enqueues it by path with the release's
+# fields as params. Going through a Dagu run, not straight to the handler, makes a
+# failed delivery show in Dagu and notify, instead of only in Trowel's log.
+description: Route a GitHub release webhook to the workspace's release watches
+
+params:
+  - REPO: ""
+  - TAG: ""
+  - TITLE: ""
+  - URL: ""
+  - PUBLISHED_AT: ""
+  - PRERELEASE: ""
+  - DRAFT: ""
+  - WATCHES: /workflows/local/release-watches.yml
+
+# Every event gets its own run; release-watch locks its state
+overlap_policy: all
+queue: release-watch
+
+env:
+  - RELEASE_WATCHES: ${WATCHES}
+
+steps:
+  - name: route
+    run: release-watch route
+
+handler_on:
+  failure:
+    run: notify-send --title "release-watch-route failed" --priority high --message "Routing $REPO $TAG failed (Dagu run ${DAG_RUN_ID}); its handler may not have started."

@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xml:lang="en-US">
+  <id>tag:github.com,2008:https://github.com/pingdotgg/t3code/releases</id>
+  <link type="text/html" rel="alternate" href="https://github.com/pingdotgg/t3code/releases"/>
+  <link type="application/atom+xml" rel="self" href="https://github.com/pingdotgg/t3code/releases.atom"/>
+  <title>Tags from t3code</title>
+  <updated>2026-11-28T16:37:20Z</updated>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/v0.1.14-nightly.20261128.5399</id>
+    <updated>2026-11-28T16:49:40Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261128.5399"/>
+    <title>T3 Code Nightly 0.1.14-nightly.20261128.5399 (c48413adf9cc)</title>
+    <content type="html">&lt;p&gt;fix(server): worktree layout commands are accepted in reftable reposi…&lt;/p&gt;
+
+&lt;p&gt;…tories (&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/45029&quot;&gt;#45029&lt;/a&gt;)&lt;/p&gt;
+
+&lt;p&gt;Co-authored-by: Julius Marminge &amp;lt;julius0216@outlook.com&amp;gt;&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/v0.1.14-nightly.20261128.5385</id>
+    <updated>2026-11-28T10:21:45Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261128.5385"/>
+    <title>T3 Code Nightly 0.1.14-nightly.20261128.5385 (0eeb7d10c8f3)</title>
+    <content type="html">&lt;p&gt;fix(server): keep ODS shape text out of cell values in attachment text (&lt;/p&gt;
+
+&lt;p&gt;&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/44854&quot;&gt;#44854&lt;/a&gt;)&lt;/p&gt;
+
+&lt;p&gt;Co-authored-by: Julius Marminge &amp;lt;julius0216@outlook.com&amp;gt;&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/v0.1.14-nightly.20261128.5372</id>
+    <updated>2026-11-28T03:48:24Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261128.5372"/>
+    <title>T3 Code Nightly 0.1.14-nightly.20261128.5372 (9ceb8bfbecd0)</title>
+    <content type="html">&lt;p&gt;fix(desktop): browser tabs keep their own zoom across navigations and…&lt;/p&gt;
+
+&lt;p&gt;… sibling tabs (&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/43323&quot;&gt;#43323&lt;/a&gt;)&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/v0.1.14-nightly.20261127.5359</id>
+    <updated>2026-11-27T21:21:19Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261127.5359"/>
+    <title>T3 Code Nightly 0.1.14-nightly.20261127.5359 (f513ffe6f9a5)</title>
+    <content type="html">&lt;p&gt;fix(server): multi-repository projects list their pull requests (&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/44399&quot;&gt;#44399&lt;/a&gt;)&lt;/p&gt;
+
+&lt;p&gt;Co-authored-by: Claude Opus 5.5 &amp;lt;noreply@anthropic.com&amp;gt;&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/v0.1.14-nightly.20261127.5345</id>
+    <updated>2026-11-27T14:49:12Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261127.5345"/>
+    <title>T3 Code Nightly 0.1.14-nightly.20261127.5345 (4c72563d949f)</title>
+    <content type="html">&lt;p&gt;fix(server): list_thread_pull_requests treats empty states as no filt…&lt;/p&gt;
+
+&lt;p&gt;…er (&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/44250&quot;&gt;#44250&lt;/a&gt;)&lt;/p&gt;
+
+&lt;p&gt;Co-authored-by: Julius Marminge &amp;lt;julius0216@outlook.com&amp;gt;&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/v0.1.14-nightly.20261127.5332</id>
+    <updated>2026-11-27T08:28:16Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261127.5332"/>
+    <title>T3 Code Nightly 0.1.14-nightly.20261127.5332 (958c26f0bfc3)</title>
+    <content type="html">&lt;p&gt;fix(pr): preview GitHub attachments by content type (&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/44042&quot;&gt;#44042&lt;/a&gt;)&lt;/p&gt;
+
+&lt;p&gt;Co-authored-by: Julius Marminge &amp;lt;julius0216@outlook.com&amp;gt;&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/v0.1.14-nightly.20261127.5319</id>
+    <updated>2026-11-27T01:51:02Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261127.5319"/>
+    <title>T3 Code Nightly 0.1.14-nightly.20261127.5319 (ee5b8469be04)</title>
+    <content type="html">&lt;p&gt;fix(mobile): review comment snippets keep deleted -- and added ++ lin…&lt;/p&gt;
+
+&lt;p&gt;…es (&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/43867&quot;&gt;#43867&lt;/a&gt;)&lt;/p&gt;
+
+&lt;p&gt;Co-authored-by: Julius Marminge &amp;lt;julius0216@outlook.com&amp;gt;&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/mobile-ios-preview-build/97aa903f9e75a3c05f348f4d78ee757e1effebd1</id>
+    <updated>2026-11-27T02:34:13Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/mobile-ios-preview-build%2F97aa903f9e75a3c05f348f4d78ee757e1effebd1"/>
+    <title>mobile-ios-preview-build/97aa903f9e75a3c05f348f4d78ee757e1effebd1</title>
+    <content type="html">&lt;p&gt;{&quot;link&quot;:&quot;&lt;a href=&quot;https://expo.dev/accounts/pingdotgg/projects/t3-code/builds/704372ff-34c9-42c5-ab14-10ecc9f71ecb%22,%22expiresAt%22:%222027-04-02T18:51:08.000Z&quot;&gt;https://expo.dev/accounts/pingdotgg/projects/t3-code/builds/…&lt;/a&gt;&lt;/p&gt;
+
+&lt;p&gt;&lt;a href=&quot;https://expo.dev/accounts/pingdotgg/projects/t3-code/builds/704372ff-34c9-42c5-ab14-10ecc9f71ecb%22,%22expiresAt%22:%222027-04-02T18:51:08.000Z&quot;&gt;…704372ff-34c9-42c5-ab14-10ecc9f71ecb&quot;,&quot;expiresAt&quot;:&quot;2027-04-02T18:51:08.000Z&lt;/a&gt;&quot;}&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/mobile-ios-preview-build/ad104bace7f6d6f83301b536f909c88110ecb15b</id>
+    <updated>2026-11-27T20:57:19Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/mobile-ios-preview-build%2Fad104bace7f6d6f83301b536f909c88110ecb15b"/>
+    <title>mobile-ios-preview-build/ad104bace7f6d6f83301b536f909c88110ecb15b</title>
+    <content type="html">&lt;p&gt;{&quot;link&quot;:&quot;&lt;a href=&quot;https://expo.dev/accounts/pingdotgg/projects/t3-code/builds/ece28780-2b63-4d57-9e66-94dd39baefe9%22,%22expiresAt%22:%222027-04-02T18:51:08.000Z&quot;&gt;https://expo.dev/accounts/pingdotgg/projects/t3-code/builds/…&lt;/a&gt;&lt;/p&gt;
+
+&lt;p&gt;&lt;a href=&quot;https://expo.dev/accounts/pingdotgg/projects/t3-code/builds/ece28780-2b63-4d57-9e66-94dd39baefe9%22,%22expiresAt%22:%222027-04-02T18:51:08.000Z&quot;&gt;…ece28780-2b63-4d57-9e66-94dd39baefe9&quot;,&quot;expiresAt&quot;:&quot;2027-04-02T18:51:08.000Z&lt;/a&gt;&quot;}&lt;/p&gt;</content>
+    <author>
+      <name>github-actions</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/in/15368?s=60&amp;v=4"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1153130349/mobile-ios-build/testflight/3.0.0/3ba2f8f6aa2b6a0aeb52e2e5d8bb925528c1aefe</id>
+    <updated>2026-11-27T21:19:38Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/pingdotgg/t3code/releases/tag/mobile-ios-build%2Ftestflight%2F3.0.0%2F3ba2f8f6aa2b6a0aeb52e2e5d8bb925528c1aefe"/>
+    <title>mobile-ios-build/testflight/3.0.0/3ba2f8f6aa2b6a0aeb52e2e5d8bb925528c1aefe</title>
+    <content type="html">&lt;p&gt;fix(web,mobile): show which environment a subagent is running on (&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/44393&quot;&gt;#44393&lt;/a&gt;&lt;/p&gt;
+
+&lt;p&gt;&lt;a class=&quot;issue-link js-issue-link&quot; href=&quot;https://github.com/pingdotgg/t3code/pull/44393&quot;&gt;&lt;/a&gt;)&lt;/p&gt;
+
+&lt;p&gt;Co-authored-by: Julius Marminge &amp;lt;julius0216@outlook.com&amp;gt;&lt;/p&gt;</content>
+    <author>
+      <name>OmarAlex24</name>
+    </author>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/77650361?s=60&amp;v=4"/>
+  </entry>
+</feed>

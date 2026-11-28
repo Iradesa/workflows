@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# t3 stand-in for tests/reactions/reactions.sh. Threads live in $STUB_STATE/threads.json.
+#   thread list --project P --json   prints them
+#   thread show ID ... --json        prints {thread: ...} for one
+#   thread start ... P -             adds one with --title, saves stdin and argv;
+#                                    prints only its id, as t3 does
+set -euo pipefail
+threads="$STUB_STATE/threads.json"
+[ -f "$threads" ] || echo '[]' >"$threads"
+case "$1 $2" in
+    "thread list") cat "$threads" ;;
+    "thread show") jq --arg id "$3" '{thread: (.[] | select(.threadId == $id))}' "$threads" ;;
+    "thread start")
+        shift 2
+        printf '%s\n' "$*" >"$STUB_STATE/start.argv"
+        echo start >>"$STUB_STATE/starts.log"
+        title=""
+        while [ $# -gt 0 ]; do
+            case $1 in --title) title=$2; shift 2 ;; *) shift ;; esac
+        done
+        cat >"$STUB_STATE/start.message"
+        # STUB_T3_DELAY widens the window between list and start, for the concurrency case
+        sleep "${STUB_T3_DELAY:-0}"
+        n=$(jq length "$threads")
+        id="thread-$n"
+        jq --arg id "$id" --arg t "$title" '. + [{threadId: $id, title: $t, archived: false, link: ("https://t3/" + $id)}]' \
+            "$threads" >"$threads.new" && mv "$threads.new" "$threads"
+        printf '{"threadId":"%s"}\n' "$id"
+        ;;
+    *) echo "t3 stub: unexpected $*" >&2; exit 2 ;;
+esac
