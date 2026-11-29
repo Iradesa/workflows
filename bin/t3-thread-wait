@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Waits for a T3 Code thread's run to end: t3-thread-start returns once T3 accepts the
+# thread, not when its work is done.
+#
+# Usage: t3-thread-wait THREAD_ID
+#
+# Environment: T3_THREAD_WAIT_TIMEOUT seconds [3600], T3_THREAD_WAIT_INTERVAL seconds [30]
+#
+# Once the thread is completed within the timeout, saves its latest message to a file of
+# its own under ${XDG_STATE_HOME:-~/.local/state}/t3-thread-wait/ and
+# prints STATUS, CREATED_AT (the thread's creation time, ISO 8601) and REPLY_FILE, one
+# KEY=value per line. The reply is a file, not a value, so Dagu never trims or expands
+# it: read it in the shell, e.g. the last non-blank line:
+#   sed -e 's/[[:space:]]*$//' -e '/^$/d' "$REPLY_FILE" | tail -n 1
+# Exits 1 when the thread ended failed, interrupted, cancelled or rolled back, when it
+# is not completed by the timeout (still running, or waiting on someone), or when
+# `t3 thread show` fails three times in a row.
+set -euo pipefail
+
+[ $# -eq 1 ] && [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait THREAD_ID" >&2; exit 2; }
+id=$1
+timeout=${T3_THREAD_WAIT_TIMEOUT:-3600} interval=${T3_THREAD_WAIT_INTERVAL:-30}
+# Times in microseconds since boot, from /proc/uptime: a monotonic clock, so setting the
+# wall clock back cannot stretch the wait, and a sub-second timeout or interval is kept to
+now() { local up; read -r up _ </proc/uptime; awk -v s="$up" 'BEGIN { printf "%d", s * 1000000 }'; }
+usec() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000000 }'; }
+sec() { awk -v u="$1" 'BEGIN { printf "%.6f", u / 1000000 }'; }
+deadline=$(( $(now) + $(usec "$timeout") )) step=$(usec "$interval") misses=0 status=unknown
+late() { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }  # the last status seen
+
+while :; do
+    left=$((deadline - $(now)))
+    [ "$left" -gt 0 ] || late
+    # A show that outlasts the deadline counts as a failed one
+    if shown=$(timeout "$(sec "$left")" t3 thread show "$id" --messages 1 --json) \
+        && seen=$(jq -er '.thread.status' <<<"$shown"); then
+        misses=0 status=$seen
+        case $status in
+            completed) [ "$(now)" -lt "$deadline" ] && break ;;
+            failed|interrupted|cancelled|rolled_back)
+                echo "thread $id ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
+        esac
+    else
+        misses=$((misses + 1))
+        [ "$misses" -lt 3 ] || { echo "thread $id: t3 thread show failed $misses times in a row" >&2; exit 1; }
+    fi
+    # idle, pending, running or waiting: give it until the deadline
+    left=$((deadline - $(now)))
+    [ "$left" -gt 0 ] || late
+    sleep "$(sec $((step < left ? step : left)))"
+done
+
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/t3-thread-wait"
+mkdir -p "$dir"
+# A file per wait: two waits for one reused thread may see different replies. The
+# message exactly, with no newline added.
+reply=$(mktemp --suffix=.md "$dir/$id.XXXXXX")
+jq -j '.messages[-1].text // ""' <<<"$shown" >"$reply"
+echo "STATUS=$status"
+echo "CREATED_AT=$(jq -r '.thread.createdAt // ""' <<<"$shown")"
+echo "REPLY_FILE=$reply"

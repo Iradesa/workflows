@@ -129,6 +129,12 @@ implementation:
   reconciliation, and stripped Git operator environment variables. A lock
   per title keeps concurrent callers from starting two threads. Prints
   `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
+- **`bin/t3-thread-wait` / `sub-dags/t3-thread-wait.yml`:** waits for a
+  thread's run to end. Fails when it ended failed, interrupted, cancelled or
+  rolled back, when it is still idle, pending, running or waiting at the
+  timeout, or when `t3 thread show` fails three times in a row. Prints
+  `STATUS`, `CREATED_AT` and `REPLY_FILE`, a file holding its latest message,
+  so Dagu never trims or expands the reply.
 
 ## Dagu failure triage
 
@@ -176,7 +182,7 @@ Handlers are built from shared steps, each usable from any DAG:
 | --- | --- |
 | `gh-workflow-run` | Dispatches a GitHub workflow and waits; outputs `CONCLUSION` and `RUN_URL` |
 | `artifact-wait` | Waits for an image, npm version or release asset to exist |
-| `t3-thread-start`, `notify` | The shared helpers above |
+| `t3-thread-start`, `t3-thread-wait`, `notify` | The shared helpers above |
 
 [skills/release-watch](skills/release-watch/SKILL.md) covers the watch list, the
 event a handler receives, a handler skeleton, replaying and troubleshooting. Its
@@ -192,4 +198,4 @@ stubbed. It covers parsing, first polls, the latest link, prereleases, coalescin
 the feed gap, failed and duplicate enqueues and their pending retries, replay, webhook routing and
 the Trowel snippet. `tests/reactions/reactions.sh` runs `gh-workflow-run` and
 `artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s
-per-title lock with `t3` stubbed, and dry-runs the release-watch sub-DAGs.
+per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-watch sub-DAGs.

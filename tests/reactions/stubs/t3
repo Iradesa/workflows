@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # t3 stand-in for tests/reactions/reactions.sh. Threads live in $STUB_STATE/threads.json.
 #   thread list --project P --json   prints them
-#   thread show ID ... --json        prints {thread: ...} for one
+#   thread show ID ... --json        prints {thread: ...} for one. With --messages N > 0,
+#                                    as t3-thread-wait polls it: running for the first
+#                                    $STUB_T3_RUNNING_SHOWS [0] shows, then
+#                                    $STUB_T3_STATUS [completed], with createdAt and one
+#                                    message, $STUB_T3_REPLY [Done.] or the
+#                                    contents of $STUB_T3_REPLY_FILE. Fails for an unknown
+#                                    ID, or every time when STUB_T3_SHOW_FAIL is set;
+#                                    STUB_T3_SHOW_DELAY slows it
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
 set -euo pipefail
@@ -9,7 +16,31 @@ threads="$STUB_STATE/threads.json"
 [ -f "$threads" ] || echo '[]' >"$threads"
 case "$1 $2" in
     "thread list") cat "$threads" ;;
-    "thread show") jq --arg id "$3" '{thread: (.[] | select(.threadId == $id))}' "$threads" ;;
+    "thread show")
+        id=$3 messages=0
+        set -- "${@:4}"
+        while [ $# -gt 0 ]; do
+            case $1 in --messages) messages=$2; shift 2 ;; *) shift ;; esac
+        done
+        if [ "$messages" = 0 ]; then
+            jq --arg id "$id" '{thread: (.[] | select(.threadId == $id))}' "$threads"
+            exit
+        fi
+        [ -z "${STUB_T3_SHOW_FAIL:-}" ] || { echo "t3: server unavailable" >&2; exit 1; }
+        sleep "${STUB_T3_SHOW_DELAY:-0}"
+        jq -e --arg id "$id" 'any(.[]; .threadId == $id)' "$threads" >/dev/null \
+            || { echo "t3: no thread $id" >&2; exit 1; }
+        n=$(( $(cat "$STUB_STATE/shows.$id" 2>/dev/null || echo 0) + 1 ))
+        echo "$n" >"$STUB_STATE/shows.$id"
+        status=${STUB_T3_STATUS:-completed}
+        [ "$n" -gt "${STUB_T3_RUNNING_SHOWS:-0}" ] || status=running
+        # Exactly, trailing newlines included: --rawfile, not a command substitution
+        if [ -n "${STUB_T3_REPLY_FILE:-}" ]; then reply=$STUB_T3_REPLY_FILE; else
+            reply="$STUB_STATE/reply.$id.$$"; printf %s "${STUB_T3_REPLY:-Done.}" >"$reply"; fi
+        jq --arg id "$id" --arg s "$status" --rawfile reply "$reply" \
+            '{thread: ((.[] | select(.threadId == $id)) + {status: $s, createdAt: "2026-11-29T01:00:00.000Z"}),
+              error: null, messages: [{role: "assistant", text: $reply}]}' "$threads"
+        ;;
     "thread start")
         shift 2
         printf '%s\n' "$*" >"$STUB_STATE/start.argv"

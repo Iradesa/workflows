@@ -80,6 +80,21 @@ steps:
         MESSAGE: "A thread is investigating."
         URL: "${THREAD.outputs.LINK}"
 
+  # Wait for the thread's run to end, so a thread that fails, is interrupted or is
+  # still going after TIMEOUT_SEC fails this run and the handler below alerts. It
+  # passes once the thread completes, even if that was to ask for an operator.
+  # REPLY_FILE holds its reply, for a step that checks what it says: read the file in
+  # the shell, since Dagu trims and expands text passed as a value.
+  - id: done
+    depends: [thread]
+    action: dag.run
+    with:
+      dag: t3-thread-wait
+      params:
+        THREAD_ID: ${THREAD.outputs.THREAD_ID}
+        TIMEOUT_SEC: "3600"
+    output: DONE
+
 handler_on:
   failure:
     run: notify-send --title "${DAG_NAME} failed for ${TAG}" --priority high --message "Dagu run ${DAG_RUN_ID} failed; ${REPO} ${TAG} was not handled."
