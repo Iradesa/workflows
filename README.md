@@ -199,3 +199,28 @@ the feed gap, failed and duplicate enqueues and their pending retries, replay, w
 the Trowel snippet. `tests/reactions/reactions.sh` runs `gh-workflow-run` and
 `artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s
 per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-watch sub-DAGs.
+
+## Memory push
+
+Mnemonic commits a project's memories to that project's branch of the `memory`
+repository and never pushes it (`mutationPushMode: main-only`), so the nightly
+Kaizen run could read only the vault's `main`. `bin/memory-push`, run by
+`sub-dags/memory-push-run.yml`, pushes every store in a workspace: the vault clone and
+each worktree of `/repos/memory.git`, found on every run. A store behind its
+upstream is rebased in a throwaway worktree, so a conflict is aborted with the
+store untouched; a store ahead is pushed, never forced; staged and uncommitted
+files are counted and never committed. A detached HEAD or a branch with no
+upstream is skipped and reported; a rebase that would lose a change (a merge
+commit's own edits) fails the store instead of moving it. One line per store, and the run fails when any
+store failed.
+
+The workflows template adds `dags/memory-push.yml`, nightly at 00:30 UTC, to new
+workspaces; an existing one adds it with
+`toha apply /workflows/main/skills/memory-push <worktree> --trust`.
+[skills/memory-push](skills/memory-push/SKILL.md) has the details.
+
+Test: `tests/memory-push/push.sh` builds temporary repositories (a remote, the bare
+clone with worktrees, the vault) and covers up to date, ahead, behind with a
+rebase, a conflict, no upstream, a detached HEAD, uncommitted files, a file that
+collides with an incoming change, a refused push, a failed fetch and the dry run,
+with git wrapped to prove nothing is forced.

@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# Pushes every memory store in the workspace to its upstream on GitHub, so a
+# reader of the remote (Kaizen's nightly run) sees every project's memories.
+#
+# Usage: memory-push [--dry-run]
+#
+# The mnemonic config has mutationPushMode "main-only": only the shared vault's
+# main branch is pushed when a memory is saved, and every project branch commits
+# locally and stays there. This closes that gap on a schedule.
+#
+# The stores, discovered on every run (nothing is listed by hand):
+#   - the vault clone: $MEMORY_PUSH_VAULT, else $VAULT_PATH, else ~/mnemonic-vault
+#   - every worktree of the bare clone $MEMORY_PUSH_BARE (default /repos/memory.git)
+#     except the bare clone itself: each project's memory/ folder, and any other
+#     worktree someone checked out, such as a handoff in an archive/ folder
+#
+# For each store:
+#   - A detached HEAD, or a branch with no upstream, is skipped and reported.
+#   - The upstream is fetched. When the store is behind, its commits are rebased
+#     onto it. Notes are separate files, so conflicts are rare. The rebase runs in
+#     a throwaway worktree, so a conflict leaves the store exactly as it was.
+#   - Commits ahead of the upstream are pushed. Never forced: a push the remote
+#     refuses is a failure.
+#   - Uncommitted and staged files are never committed or stashed. Other threads
+#     stage notes mid-write. They are counted in the store's line. A store that
+#     needs a rebase moves to the new tip without touching them, and fails
+#     instead when an uncommitted file collides with an incoming change.
+#
+# Prints one line per store and a total, and exits 1 when any store failed (or
+# there were no stores at all). With --dry-run (or MEMORY_PUSH_DRY_RUN=1) it
+# fetches (which updates the remote-tracking refs), then reports what it would rebase
+# and push. No branch, file or remote changes.
+#
+# Unattended, Dagu's base config makes git run as wyrd-automation[bot] over
+# HTTPS (GIT_OPERATOR=automation, and the credential helper rewrites the
+# stores' git@github.com: remote), which is what the pushes and rebase commits use.
+#
+# MEMORY_PUSH_GIT_TIMEOUT (seconds, default 120) bounds each fetch and push.
+# MEMORY_PUSH_LOCK names the lock file that keeps two runs from overlapping.
+set -uo pipefail
+
+dry_run=${MEMORY_PUSH_DRY_RUN:-}
+case "${1:-}" in
+    "") ;;
+    --dry-run) dry_run=1 ;;
+    -h | --help) sed -n '2,/^set -uo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: memory-push [--dry-run]" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "usage: memory-push [--dry-run]" >&2; exit 2; }
+[ "$dry_run" = 0 ] && dry_run=
+
+vault=${MEMORY_PUSH_VAULT:-${VAULT_PATH:-$HOME/mnemonic-vault}}
+bare=${MEMORY_PUSH_BARE:-/repos/memory.git}
+net_timeout=${MEMORY_PUSH_GIT_TIMEOUT:-120}
+lock=${MEMORY_PUSH_LOCK:-${XDG_STATE_HOME:-$HOME/.local/state}/memory-push.lock}
+
+# Never ask for a password, and never open an editor during a rebase
+export GIT_TERMINAL_PROMPT=0 GIT_EDITOR=true
+
+scratch= tree_store=
+cleanup() {
+    # A run killed mid-rebase leaves its throwaway worktree registered in the store
+    [ -z "$tree_store" ] || git -C "$tree_store" worktree remove --force "$scratch/tree" >/dev/null 2>&1
+    [ -z "$scratch" ] || rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+mkdir -p "$(dirname "$lock")"
+exec 9>"$lock"
+flock -w 300 9 || { echo "memory-push: another run holds $lock" >&2; exit 1; }
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/memory-push.XXXXXXXX")
+
+# ---------------------------------------------------------------- discovery
+stores=()
+seen=" "
+declare -A common_of
+# add_store PATH [COMMON]: COMMON is the git directory a linked worktree must share
+add_store() {
+    local path=$1 key
+    key=$(realpath -m -- "$path")
+    case "$seen" in *" $key "*) return ;; esac
+    seen+="$key "
+    stores+=("$key")
+    common_of[$key]=${2:+$(realpath -m -- "$2")}
+}
+
+if [ -e "$vault/.git" ]; then
+    add_store "$vault"
+else
+    echo "memory-push: no vault clone at $vault" >&2
+fi
+if [ -f "$bare/HEAD" ]; then
+    # A discovered worktree must belong to the bare clone: a registered folder whose
+    # own .git is gone would otherwise resolve to whatever repository holds it
+    if listing=$(git -C "$bare" worktree list --porcelain 2>"$scratch/list.err"); then
+        path= is_bare=
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                "worktree "*) path=${line#worktree } is_bare= ;;
+                bare) is_bare=1 ;;
+                "")
+                    [ -z "$path" ] || [ -n "$is_bare" ] || add_store "$path" "$bare"
+                    path= is_bare= ;;
+            esac
+        done <<<"$listing"
+        [ -z "$path" ] || [ -n "$is_bare" ] || add_store "$path" "$bare"
+    else
+        echo "memory-push: cannot list the worktrees of $bare: $(head -n 1 "$scratch/list.err")" >&2
+        # The stores we did find are still pushed, but the run must not read as success
+        discovery_failed=1
+    fi
+else
+    echo "memory-push: no bare clone at $bare" >&2
+fi
+
+# ---------------------------------------------------------------- one store
+# Sets: result (ok | skipped | failed), branch, detail
+store= branch= result= detail=
+
+skip() { result=skipped detail=$1; }
+fail() { result=failed detail=$1; }
+# The line of git's output that says what went wrong, else its first line
+first_line() { grep -m1 -E 'error:|fatal:|rejected|denied|Permission|timed out' <<<"$1" || head -n 1 <<<"$1"; }
+
+# Run a network git command in the store, bounded by the timeout. Output in net_out.
+net() {
+    local rc=0
+    net_out=$(timeout "$net_timeout" git -C "$store" "$@" 2>&1 </dev/null) || rc=$?
+    [ "$rc" -ne 124 ] || net_out="timed out after ${net_timeout}s"
+    return "$rc"
+}
+
+# Count what is uncommitted, without touching it
+dirty_note() {
+    local entry xy staged=0 modified=0 untracked=0 total=0 skip_next
+    while IFS= read -r -d '' entry; do
+        xy=${entry:0:2}
+        total=$((total + 1))
+        case "$xy" in
+            '??') untracked=$((untracked + 1)) ;;
+            *)
+                [ "${xy:0:1}" = " " ] || staged=$((staged + 1))
+                [ "${xy:1:1}" = " " ] || modified=$((modified + 1))
+                # A rename or copy carries its old path as a second record
+                case "$xy" in R? | C? | ?R | ?C) IFS= read -r -d '' skip_next ;; esac ;;
+        esac
+    done < <(git -C "$store" status --porcelain=v1 -z --untracked-files=all 2>/dev/null)
+    if [ "$total" -eq 0 ]; then
+        dirty="clean"
+    else
+        dirty="$total uncommitted ($staged staged, $modified modified, $untracked untracked)"
+    fi
+}
+
+# Replay the store's own commits onto the fetched upstream and move the branch
+# there. Nothing in the store changes unless the whole move can be made. Sets tip
+# to the commit the store now holds, which is the one to push.
+rebase_store() {
+    local old target tree conflicts err base expected actual merges
+    old=$head_oid target=$upstream_oid
+    if [ "$ahead" -eq 0 ]; then
+        tip=$target
+    else
+        # Rebase where no one is working, so a conflict never reaches the store
+        tree=$scratch/tree
+        if ! err=$(git -C "$store" worktree add --quiet --detach "$tree" "$old" 2>&1); then
+            fail "cannot make a worktree to rebase in: $(first_line "$err")"
+            return 1
+        fi
+        tree_store=$store
+        if ! err=$(git -C "$tree" rebase --quiet --rebase-merges "$target" 2>&1 </dev/null); then
+            conflicts=$(git -C "$tree" diff --name-only --diff-filter=U | paste -sd' ' -)
+            git -C "$tree" rebase --abort >/dev/null 2>&1
+            git -C "$store" worktree remove --force "$tree" >/dev/null 2>&1
+            tree_store=
+            if [ -n "$conflicts" ]; then
+                fail "rebase onto $upstream conflicts in: $conflicts (aborted, store unchanged)"
+            else
+                fail "rebase onto $upstream failed: $(first_line "$err") (store unchanged)"
+            fi
+            return 1
+        fi
+        tip=$(git -C "$tree" rev-parse HEAD)
+        git -C "$store" worktree remove --force "$tree" >/dev/null 2>&1
+        tree_store=
+        # The rebase must keep every change: a merge commit's own edits, for one, are
+        # lost by a rebase. Compare with a three-way merge of the same two commits.
+        # Only where a merge commit is replayed: a linear replay keeps every change, and
+        # the endpoint merge would reject one that skipped a commit already upstream.
+        merges=$(git -C "$store" rev-list --merges --max-count=1 "$target..$old" 2>&1) \
+            || { fail "cannot check the commits to replay for merges: $(first_line "$merges"); store unchanged"; return 1; }
+        if [ -n "$merges" ]; then
+            base=$(git -C "$store" merge-base "$old" "$target") \
+                && expected=$(git -C "$store" merge-tree --write-tree --merge-base="$base" "$old" "$target" 2>/dev/null | head -n 1) \
+                && actual=$(git -C "$store" rev-parse "$tip^{tree}") \
+                && [ "$expected" = "$actual" ] \
+                || { fail "the rebase does not keep a merge commit's own changes; store unchanged"; return 1; }
+        fi
+    fi
+    # The work tree first. A two-way merge keeps staged and unstaged files, and
+    # refuses, changing nothing, when one collides with an incoming change.
+    if ! err=$(git -C "$store" read-tree -m -u "$old" "$tip" 2>&1); then
+        fail "uncommitted files collide with the rebase; store unchanged: $(first_line "$err")"
+        return 1
+    fi
+    # Then the branch, only if it is still where this run found it. A commit made in
+    # between has the old branch for its parent and the new files, which the next run
+    # replays harmlessly; the other order would commit the new branch with the old files,
+    # which reads as deleting what was just fetched.
+    if ! err=$(git -C "$store" update-ref -m "memory-push: rebase onto $upstream" \
+        "refs/heads/$branch" "$tip" "$old" 2>&1); then
+        # Left as it is, not rolled back: putting the work tree back would race the same
+        # writers, and a deletion staged by a blind rollback is worse than the incoming
+        # files that stay staged. The next run settles them.
+        fail "$branch was not updated ($(first_line "$err")); a commit made during the run stays on the branch, nothing was pushed, and incoming files may show as staged until the next run"
+        return 1
+    fi
+}
+
+process_store() {
+    store=$1 branch= result= detail= dirty= remote= merge= upstream= tip=
+    local err counts behind ahead pushed_note= rebased_note= top common head_oid upstream_oid
+
+    if [ ! -d "$store" ]; then skip "worktree folder is missing"; return; fi
+    # The folder must be a work tree of its own, not a folder inside another repository
+    top=$(git -C "$store" rev-parse --show-toplevel 2>/dev/null) || top=
+    if [ -z "$top" ] || [ "$(realpath -m -- "$top")" != "$store" ]; then
+        skip "folder is not a git work tree of its own"
+        return
+    fi
+    if [ -n "${common_of[$store]:-}" ]; then
+        common=$(git -C "$store" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
+        if [ "$(realpath -m -- "$common")" != "${common_of[$store]}" ]; then
+            skip "folder is not a worktree of ${common_of[$store]}"
+            return
+        fi
+    fi
+    dirty_note
+    if ! branch=$(git -C "$store" symbolic-ref --quiet --short HEAD); then
+        branch="(detached)"
+        skip "detached HEAD"
+        return
+    fi
+    # From the branch's configuration: the remote-tracking ref may be missing, and the fetch makes it
+    remote=$(git -C "$store" config "branch.$branch.remote" || true)
+    merge=$(git -C "$store" config "branch.$branch.merge" || true)
+    if [ -z "$remote" ] || [ -z "$merge" ]; then
+        skip "no upstream"
+        return
+    fi
+    case "$merge" in refs/heads/?*) ;; *) skip "upstream $merge is not a branch"; return ;; esac
+    if [ "$remote" = . ]; then
+        skip "upstream is a local branch"
+        return
+    fi
+    upstream=refs/remotes/$remote/${merge#refs/heads/}
+
+    if ! net fetch --quiet --no-tags "$remote" "+$merge:$upstream"; then
+        fail "fetch from $remote failed: $(first_line "$net_out")"
+        return
+    fi
+    # Object ids, read once: a commit made in the store from here on changes neither
+    # the comparison nor what is moved or pushed, and the branch update below
+    # refuses if the branch is no longer at head_oid
+    head_oid=$(git -C "$store" rev-parse "refs/heads/$branch") || { fail "cannot read $branch"; return; }
+    upstream_oid=$(git -C "$store" rev-parse "$upstream") || { fail "cannot read $upstream"; return; }
+    counts=$(git -C "$store" rev-list --left-right --count "$head_oid...$upstream_oid") \
+        || { fail "cannot compare with $upstream"; return; }
+    read -r ahead behind <<<"$counts"
+    tip=$head_oid
+
+    if [ "$behind" -gt 0 ]; then
+        if [ -n "$dry_run" ]; then
+            rebased_note="would rebase $ahead onto $behind new"
+        else
+            rebase_store || return
+            rebased_note="rebased onto $behind new"
+            ahead=$(git -C "$store" rev-list --count "$upstream_oid..$tip") \
+                || { fail "cannot count the commits to push after the rebase"; return; }
+        fi
+    fi
+    if [ "$ahead" -gt 0 ]; then
+        if [ -n "$dry_run" ]; then
+            pushed_note="would push $ahead commit(s)"
+        # By object id: a commit made in the store meanwhile is not pushed unseen
+        elif net push --quiet "$remote" "$tip:$merge"; then
+            pushed_note="pushed $ahead commit(s)"
+        else
+            fail "${rebased_note:+$rebased_note, }push to $remote failed: $(first_line "$net_out")"
+            return
+        fi
+    fi
+    result=ok
+    detail=${rebased_note:-}
+    [ -z "$pushed_note" ] || detail=${detail:+$detail, }$pushed_note
+    [ -n "$detail" ] || detail="up to date"
+    detail="$detail; $dirty"
+}
+
+# ---------------------------------------------------------------- run
+n_ok=0 n_skipped=0 n_failed=0
+for s in "${stores[@]}"; do
+    process_store "$s"
+    case "$result" in
+        ok) n_ok=$((n_ok + 1)); tag=ok ;;
+        skipped) n_skipped=$((n_skipped + 1)); tag=skipped ;;
+        *) n_failed=$((n_failed + 1)); tag=FAILED ;;
+    esac
+    # A skipped or failed store still reports what it holds uncommitted
+    [ -z "$dirty" ] || [ "$result" = ok ] || detail="$detail; $dirty"
+    printf '%-8s %s [%s] %s\n' "$tag" "$s" "${branch:-?}" "$detail"
+done
+
+total=${#stores[@]}
+printf 'memory-push: %d store(s): %d ok, %d skipped, %d failed%s\n' \
+    "$total" "$n_ok" "$n_skipped" "$n_failed" "${dry_run:+ (dry run)}"
+if [ "$total" -eq 0 ]; then
+    echo "memory-push: found no memory stores; $vault and $bare hold none" >&2
+    exit 1
+fi
+[ "$n_failed" -eq 0 ] && [ -z "${discovery_failed:-}" ]
