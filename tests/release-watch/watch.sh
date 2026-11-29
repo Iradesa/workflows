@@ -9,7 +9,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$root/tests/release-watch"
 scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
+trap '[ -z "${server:-}" ] || kill "$server" 2>/dev/null || true; rm -rf "$scratch"' EXIT
 
 export PATH="$here/stubs:$root/bin:$PATH"
 export RELEASE_WATCH_DAGU=dagu RELEASE_WATCH_DAGU_CONFIG=/dev/null RELEASE_WATCH_WORKSPACE=test
@@ -36,6 +36,8 @@ new_case() {
     export RELEASE_WATCH_GITHUB="file://$dir/web" RELEASE_WATCH_API="file://$dir/api"
     export RELEASE_WATCH_STATE="$dir/state" RELEASE_WATCHES="$dir/watches.yml" STUB_STATE="$dir/stub"
     export RELEASE_WATCH_DAGS="$dir/dags"
+    # Polls happen on the 21st, after the fixtures' last poll's entries and before their new ones
+    export RELEASE_WATCH_NOW=2026-11-21T00:00:00Z
     mkdir -p "$RELEASE_WATCH_DAGS"
     : >"$STUB_STATE/dagu.log"
     : >"$STUB_STATE/notify.log"
@@ -283,14 +285,252 @@ python3 -I -c '
 import json, sys
 tags = ["n12", "n11", "n10", "n9", "n8", "n7", "n6", "n5", "n4", "n3", "v2", "n2", "n1", "v1"]
 print(json.dumps([{"tag_name": t, "name": t, "html_url": "u/" + t, "published_at": "", "prerelease": False, "draft": False} for t in tags]))
-' >"$dir/api/repos/a/b/releases?per_page=100.json"
+' >"$dir/api/repos/a/b/releases?per_page=100&page=1.json"
 poll
 check "a full feed with nothing seen backfills from the API" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
 check "events found that way say so" is "$(param "$(release-watch run-id w v2)" SOURCE)" api
-rm "$dir/api/repos/a/b/releases?per_page=100.json"
+rm "$dir/api/repos/a/b/releases?per_page=100&page=1.json"
 feed a/b releases m10 m9 m8 m7 m6 m5 m4 m3 m2 m1
 poll
 check "a gap the API cannot close notifies" grep -q "release-watch gap: w" "$STUB_STATE/notify.log"
+
+new_case gap-pages
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# api_page PAGE TAG...: one page of the releases listing
+api_page() {
+    local page=$1; shift
+    releases "$@" >"$dir/api/repos/a/b/releases?per_page=100&page=$page.json"
+}
+# releases TAG[@PUBLISHED]...: a releases listing; PUBLISHED is a day, 2026-11-DD, or a
+# day and time, DDTHH:MM:SS
+releases() {
+    python3 -I -c '
+import json, sys
+def one(a):
+    t, _, day = a.partition("@")
+    return {"tag_name": t, "name": t, "html_url": "u/" + t, "prerelease": False, "draft": False,
+            "published_at": ("2026-11-" + day + ("Z" if "T" in day else "T00:00:00Z")) if day else ""}
+print(json.dumps([one(a) for a in sys.argv[1:]]))
+' "$@"
+}
+api_page 1 $(seq -f 'n%g' 200 -1 101)
+api_page 2 $(seq -f 'n%g' 100 -1 2) v2
+api_page 3 n1 v1
+poll
+check "a gap deeper than one API page pages back to the last poll's entries" \
+    grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "without a gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+feed a/b releases m10 m9 m8 m7 m6 m5 m4 m3 m2 m1
+api_page 1 $(seq -f 'm%g' 200 -1 101)
+api_page 2 $(seq -f 'm%g' 100 -1 1)
+RELEASE_WATCH_API_PAGES=2 poll
+check "a gap past the page limit notifies" grep -q "release-watch gap: w.*more than 200 new entries" "$STUB_STATE/notify.log"
+
+# serve DIR: an HTTP API on loopback whose Nth request for a path gets DIR/<path>.N,
+# or the highest N there is: a listing that changes between reads. Sets RELEASE_WATCH_API.
+serve() {
+    python3 -I - "$1" "$dir/port" <<'PY' &
+import http.server, os, re, sys, urllib.parse
+root, portfile = sys.argv[1], sys.argv[2]
+seen = {}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        name = os.path.join(root, urllib.parse.unquote(self.path).lstrip("/"))
+        n = seen[name] = seen.get(name, 0) + 1
+        with open(os.path.join(root, "requests.log"), "a") as log:
+            log.write(f"{self.path} cache-control={self.headers.get('Cache-Control')}\n")
+        have = sorted(int(m.group(1)) for f in os.listdir(os.path.dirname(name))
+                      if (m := re.fullmatch(re.escape(os.path.basename(name)) + r"\.(\d+)", f)))
+        pick = [k for k in have if k <= n] or have[:1]
+        if not pick:
+            self.send_response(404); self.end_headers(); return
+        body = open(f"{name}.{pick[-1]}", "rb").read()
+        self.send_response(200); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(portfile, "w").write(str(s.server_port))
+s.serve_forever()
+PY
+    server=$!
+    for _ in $(seq 50); do [ -s "$dir/port" ] && break; sleep 0.1; done
+    export RELEASE_WATCH_API="http://127.0.0.1:$(cat "$dir/port")"
+}
+stop_serving() { kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; rm -f "$dir/port"; }
+
+new_case gap-drift
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+api="$dir/served/repos/a/b"
+mkdir -p "$api"
+# The first read sees page 1 of [n200..n101, v2, v1]; n200 is deleted before its page
+# 2, so v2 moves into page 1, already read, and page 2 holds only v1. Later reads see
+# the listing as it now stands.
+releases $(seq -f 'n%g' 200 -1 101) >"$api/releases?per_page=100&page=1.1"
+releases $(seq -f 'n%g' 199 -1 101) v2 >"$api/releases?per_page=100&page=1.2"
+releases v1 >"$api/releases?per_page=100&page=2.1"
+serve "$dir/served"
+poll
+stop_serving
+check "a release shifted past a page boundary mid-read is still started" \
+    grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "once the listing holds still for two reads" has "$out" "the listing changed between two reads"
+check "with no gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+check "asking caches to revalidate every page" \
+    bash -c '! grep -v "cache-control=no-cache$" "$1"' _ "$dir/served/requests.log"
+
+new_case gap-unsettled
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+api="$dir/served/repos/a/b"
+mkdir -p "$api"
+for k in 1 2 3; do releases "x$k" n2 n1 v1 >"$api/releases?per_page=100&page=1.$k"; done
+serve "$dir/served"
+poll
+stop_serving
+check "a listing that changes on every read alerts" \
+    grep -q "release-watch gap: w.*changed on each of 3 reads" "$STUB_STATE/notify.log"
+
+new_case gap-order
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# As GitHub lists Codex: v2, published after v1, sits just behind it, and v0 before
+# both. The last poll's n1 and v1 were published on the 20th.
+api_page 1 $(seq -f 'n%g@25' 200 -1 103) n1@20 v1@20 v2@21 v0@10
+api_page 2 v3@21 $(seq -f 'o%g@09' 100 -1 3) v1old@01
+poll
+check "a release listed behind the last poll's but published after it starts" \
+    grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "one published before the last poll's does not" bash -c "! grep -q ' $(release-watch run-id w v0)$' '$STUB_STATE/dagu.log'"
+check "and so does one a page further on, as the listing is read past the last poll's" \
+    grep -q "^enqueue h $(release-watch run-id w v3)$" "$STUB_STATE/dagu.log"
+check "without a gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+
+new_case gap-order-limit
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+api_page 1 $(seq -f 'n%g@25' 200 -1 102) n1@20 v1@20
+api_page 2 $(seq -f 'm%g@22' 100 -1 1)
+RELEASE_WATCH_API_PAGES=2 poll
+check "a listing still newer than the last poll's at the page limit alerts" \
+    grep -q "release-watch gap: w.*page limit was reached before the listing passed" "$STUB_STATE/notify.log"
+
+new_case gap-edge
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# Page 2 ends with the last poll's v1, and the rest of it is older; v2, published after
+# v1, starts page 3
+api_page 1 $(seq -f 'n%g@25' 200 -1 101)
+api_page 2 n1@20 $(seq -f 'o%g@09' 98 -1 1) v1@20
+api_page 3 v2@21 p1@08
+RELEASE_WATCH_API_PAGES=3 poll
+check "a release just past a page ending at the last poll's is read and started" \
+    grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
+check "without a gap alert" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+
+new_case gap-deleted
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b releases n1 v1
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+# The last poll's n1 and v1 are gone from the API; below the new releases lie 300 old ones
+api_page 1 $(seq -f 'n%g@25' 200 -1 102) v5@22
+api_page 2 $(seq -f 'v%g@01' 400 -1 301)
+api_page 3 $(seq -f 'v%g@01' 300 -1 201)
+api_page 4 $(seq -f 'v%g@01' 200 -1 101)
+api_page 5 v100@01
+cp "$RELEASE_WATCH_STATE/w.json" "$dir/before.json"
+poll
+check "with the last poll's entries deleted, one published since that poll starts" \
+    grep -q "^enqueue h $(release-watch run-id w v5)$" "$STUB_STATE/dagu.log"
+check "and the old ones below it do not" is "$(enqueued h)" 1
+check "without a gap alert, as the last poll's time bounds it" bash -c "! grep -q gap '$STUB_STATE/notify.log'"
+jq 'del(.polled_at)' "$dir/before.json" >"$RELEASE_WATCH_STATE/w.json"
+: >"$STUB_STATE/dagu.log"
+: >"$STUB_STATE/notify.log"
+poll
+check "with no time saved for the last poll, nothing is started from the API" is "$(enqueued h)" 0
+check "and the alert says why" grep -q "release-watch gap: w.*no date to start from" "$STUB_STATE/notify.log"
+cp "$dir/before.json" "$RELEASE_WATCH_STATE/w.json"
+: >"$STUB_STATE/dagu.log"
+: >"$STUB_STATE/notify.log"
+rm "$dir/api/repos/a/b/"*
+api_page 1 n3@25 x1@24 v6@23 v4@01
+poll
+check "a whole listing without the last poll's entries starts what matches since that poll" \
+    is "$(enqueued h)" 1
+check "and alerts with what it found, not what it started" \
+    grep -q "release-watch gap: w.*were they deleted? Found 3 published since 2026-11-20T00:00:00Z; those that match are started" "$STUB_STATE/notify.log"
+
+new_case gap-margin
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, match: {tag: '^v\d+$'}, run: h}
+EOF2
+# The watch begins at midnight with ten releases from 22:00; v99, from 21:00, is older
+feed a/b releases c9 c8 c7 c6 c5 c4 c3 c2 c1 c0
+poll
+feed a/b releases n10 n9 n8 n7 n6 n5 n4 n3 n2 n1
+mkdir -p "$dir/api/repos/a/b"
+api_page 1 $(for i in $(seq 10 -1 1); do printf 'n%d@21T00:%02d:00 ' "$i" "$i"; done) v100@21T00:00:30 \
+    $(for i in $(seq 9 -1 0); do printf 'c%d@20T22:%02d:00 ' "$i" "$i"; done) v99@20T21:00:00
+RELEASE_WATCH_NOW=2026-11-21T01:00:00Z poll
+check "a release missed since the last poll starts" grep -q "^enqueue h $(release-watch run-id w v100)$" "$STUB_STATE/dagu.log"
+check "and one from before the watch began does not, though within a day of its last poll" is "$(enqueued h)" 1
+
+new_case gap-tags
+watches <<'EOF2'
+watches:
+  - {name: w, repo: a/b, kind: tag, match: {tag: '^v\d+$'}, run: h}
+EOF2
+feed a/b tags n1 v1
+poll
+feed a/b tags n10 n9 n8 n7 n6 n5 n4 n3 n2 n0
+mkdir -p "$dir/api/repos/a/b"
+python3 -I -c 'import json; print(json.dumps([{"name": t, "commit": {"sha": "s"}} for t in ["v9", "v1", "v2"]]))' \
+    >"$dir/api/repos/a/b/tags?per_page=100&page=1.json"
+poll
+check "a tag backfill starts what precedes the last poll's tag" grep -q "^enqueue h $(release-watch run-id w v9)$" "$STUB_STATE/dagu.log"
+check "and alerts that tags past it may be missed, as the tags API is not in date order" \
+    grep -q "release-watch gap: w.*not in date order" "$STUB_STATE/notify.log"
 
 new_case feed-down
 echo "$t3_watch" | watches
@@ -378,7 +618,7 @@ mkdir -p "$dir/api/repos/a/b"
 python3 -I -c '
 import json
 print(json.dumps([{"tag_name": "v%d" % n, "name": "", "html_url": "", "published_at": "", "prerelease": False, "draft": False} for n in range(12, 0, -1)]))
-' >"$dir/api/repos/a/b/releases?per_page=100.json"
+' >"$dir/api/repos/a/b/releases?per_page=100&page=1.json"
 poll
 check "a webhook delivery does not hide a feed gap" grep -q "^enqueue h $(release-watch run-id w v2)$" "$STUB_STATE/dagu.log"
 check "the webhook's tag is not started twice" is "$(grep -c "$(release-watch run-id w v12)" "$STUB_STATE/dagu.log")" 1
