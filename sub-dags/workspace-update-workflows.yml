@@ -36,9 +36,15 @@ steps:
         echo "workspace-update-workflows: /workflows/main is on '${branch:-a detached head}', not main; not updating" >&2
         exit 1
       fi
-      if [ -n "$(git status --porcelain)" ]; then
+      # Explicit, so status.showUntrackedFiles=no cannot hide untracked work
+      if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
         echo "workspace-update-workflows: /workflows/main has uncommitted changes; not updating" >&2
         exit 1
       fi
-      git pull --ff-only
+      # Not git pull: a merge overwrites ignored files that the incoming commits
+      # start to track, even on a fast-forward, unless told not to. And with
+      # merge.autostash set it stashes a local change made since the check above,
+      # moves the branch and leaves the change in conflict
+      git fetch --quiet origin
+      git merge --ff-only --no-overwrite-ignore --no-autostash --quiet refs/remotes/origin/main
       git log -1 --oneline

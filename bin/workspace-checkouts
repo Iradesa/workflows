@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# Fast-forwards the workspace's registered Git checkouts when their branch is pushed.
+#
+# Usage:
+#   workspace-checkouts list               print each checkout: path, repository, tracked ref, remote
+#   workspace-checkouts route              fast-forward the checkouts that track REPO's REF
+#   workspace-checkouts trowel [--dry-run] write the Trowel snippet subscribing to their pushes
+#
+# A checkout is registered by its path, or a glob of paths, in the registry; the
+# repository and branch are read from the checkout itself: the remote and branch its
+# current branch tracks. /workflows/main and /workflows/local are always registered.
+# The registry is YAML:
+#
+#   checkouts:
+#     - /workspace/workspaces/*/main
+#
+# route reads the push from REPO (owner/name), REF (refs/heads/<branch>) and SHA (the
+# head commit), as the Trowel snippet's transform sets them. It fast-forwards only: a
+# checkout with uncommitted or untracked changes, that has diverged, or whose update
+# would overwrite an ignored file is left alone and reported, and route exits 1 after
+# trying the others. A registered folder must be a checkout's root, not a folder in it.
+#
+# trowel writes one subject per registered repository, github.<owner>.<repo>.push.none,
+# to the conf.d directory beside Trowel's configuration, after validating the result.
+# A registry that cannot be read keeps the live snippet and fails. A repository with a
+# dot in its name cannot have a subject: trowel says so and exits 1 after writing the rest.
+#
+# Environment (defaults in brackets; the tests point them at fixtures):
+#   WORKSPACE_CHECKOUTS           the registry [/workflows/local/checkouts.yml]
+#   WORKSPACE_CHECKOUTS_BUILTIN   always-registered paths, space-separated [/workflows/main /workflows/local]
+#   WORKSPACE_CHECKOUTS_TROWEL_CONFIG  Trowel's main config [/etc/trowel/config.yml]
+#   WORKSPACE_CHECKOUTS_TROWEL    trowel binary [trowel]
+#   WORKSPACE_CHECKOUTS_WORKSPACE workspace slug for relay names [$WORKSPACE, else the
+#                                 workspace/<slug> branch of /workflows/local]
+set -euo pipefail
+
+REGISTRY="${WORKSPACE_CHECKOUTS:-/workflows/local/checkouts.yml}"
+BUILTIN="${WORKSPACE_CHECKOUTS_BUILTIN-/workflows/main /workflows/local}"
+TROWEL_CONFIG="${WORKSPACE_CHECKOUTS_TROWEL_CONFIG:-/etc/trowel/config.yml}"
+TROWEL="${WORKSPACE_CHECKOUTS_TROWEL:-trowel}"
+SNIPPET=50-workspace-checkouts.yml
+ZERO=0000000000000000000000000000000000000000
+
+log() { echo "workspace-checkouts: $*" >&2; }
+
+# owner/name from a remote URL: git@github.com:o/r.git, https://github.com/o/r, a path
+repo_of() {
+    local url="${1%/}"
+    url="${url%.git}"
+    url="${url//://}"
+    local name="${url##*/}" rest="${url%/*}"
+    echo "${rest##*/}/$name" | tr '[:upper:]' '[:lower:]'
+}
+
+# The registered paths, globs expanded, one per line, each once. Fails when the
+# registry cannot be read, so a broken registry never reads as an empty one.
+paths() {
+    local patterns=() p entries match doc list
+    read -r -a patterns <<<"$BUILTIN"
+    if [ -f "$REGISTRY" ]; then
+        # A list of strings, or nothing: any other shape is an error, not an empty registry
+        # Not yq's //, which also replaces false: only an absent or null list is empty
+        doc=$(yq 'type' "$REGISTRY" 2>/dev/null || true)
+        list=$(yq '.checkouts | type' "$REGISTRY" 2>/dev/null || true)
+        if { [ "$doc" != '!!map' ] && [ "$doc" != '!!null' ]; } ||
+            { [ "$list" != '!!seq' ] && [ "$list" != '!!null' ]; } ||
+            [ "$(yq '[(.checkouts // [])[] | select(type != "!!str")] | length' "$REGISTRY" 2>/dev/null)" != 0 ]; then
+            log "the registry $REGISTRY is not valid: it needs 'checkouts:' as a list of paths or globs"
+            return 1
+        fi
+        if ! entries=$(yq -r '.checkouts // [] | .[]' "$REGISTRY"); then
+            log "cannot read the registry $REGISTRY"
+            return 1
+        fi
+        while IFS= read -r p; do
+            [ -n "$p" ] && patterns+=("$p")
+        done <<<"$entries"
+    fi
+    for p in "${patterns[@]}"; do
+        # compgen -G expands one glob without splitting it on whitespace
+        while IFS= read -r match; do
+            [ -d "$match" ] && (cd "$match" && pwd -P)
+        done < <(compgen -G "$p" || true)
+    done | awk '!seen[$0]++'
+}
+
+# path<TAB>owner/name<TAB>refs/heads/<branch> for each registered checkout on a tracking branch
+cmd_list() {
+    local all path top head remote ref url
+    all=$(paths) || return 1
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null || true)
+        if [ -z "$top" ]; then
+            log "$path is not a Git checkout; ignored"
+            continue
+        fi
+        # A folder inside a checkout must not select the checkout around it
+        if [ "$(cd "$top" && pwd -P)" != "$path" ]; then
+            log "$path is inside the checkout $top, not its root; ignored"
+            continue
+        fi
+        head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
+        if [ -z "$head" ]; then
+            log "$path is on a detached head; ignored"
+            continue
+        fi
+        read -r remote ref < <(git -C "$path" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' "$head") || true
+        if [ -z "${remote:-}" ] || [ -z "${ref:-}" ]; then
+            log "$path: ${head#refs/heads/} tracks no remote branch; ignored"
+            continue
+        fi
+        url=$(git -C "$path" remote get-url "$remote")
+        printf '%s\t%s\t%s\t%s\n' "$path" "$(repo_of "$url")" "$ref" "$remote"
+    done <<<"$all"
+}
+
+cmd_route() {
+    local repo ref sha failed=0 matched=0 all path r rf remote before head tracking
+    repo=$(echo "${REPO:?REPO is required}" | tr '[:upper:]' '[:lower:]')
+    ref="${REF:?REF is required}"
+    sha="${SHA:-}"
+    if [ "$sha" = "$ZERO" ]; then
+        echo "push deleted $repo $ref; nothing to pull"
+        return 0
+    fi
+    all=$(cmd_list) || return 1
+    while IFS=$'\t' read -r path r rf remote; do
+        [ -n "$path" ] && [ "$r" = "$repo" ] && [ "$rf" = "$ref" ] || continue
+        matched=$((matched + 1))
+        # Untracked files count too: they may be someone's work in progress. Explicit,
+        # so a checkout's status.showUntrackedFiles=no cannot hide them
+        if [ -n "$(git -C "$path" status --porcelain --untracked-files=normal)" ]; then
+            log "$path has uncommitted or untracked changes; not updating"
+            failed=1
+            continue
+        fi
+        before=$(git -C "$path" rev-parse --short HEAD)
+        head=$(git -C "$path" symbolic-ref --quiet HEAD || true)
+        tracking=$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)
+        # The list was read before earlier checkouts were fetched: the branch matched
+        # then must still be the one checked out, tracking the pushed branch
+        if [ -z "$head" ] || [ "$(git -C "$path" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' "$head")" != "$remote $rf" ]; then
+            log "$path changed branch since it was matched; not updating"
+            failed=1
+            continue
+        fi
+        if ! git -C "$path" fetch --quiet "$remote"; then
+            log "$path cannot fetch $remote; not updating"
+            failed=1
+            continue
+        fi
+        # The checkout may have changed while fetching: update only the branch matched
+        # above, still tracking the same remote branch
+        if [ "$(git -C "$path" symbolic-ref --quiet HEAD || true)" != "$head" ] ||
+            [ "$(git -C "$path" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null || true)" != "$tracking" ] ||
+            [ -z "$tracking" ]; then
+            log "$path changed branch while fetching; not updating"
+            failed=1
+            continue
+        fi
+        # Not git pull: a merge overwrites ignored files that the incoming commits
+        # start to track, even on a fast-forward, unless told not to. And with
+        # merge.autostash set it stashes a local change made since the check above,
+        # moves the branch and leaves the change in conflict
+        if ! git -C "$path" merge --ff-only --no-overwrite-ignore --no-autostash --quiet "$tracking"; then
+            log "$path cannot fast-forward to $repo ${ref#refs/heads/}; not updating"
+            failed=1
+            continue
+        fi
+        echo "$path: $before -> $(git -C "$path" log -1 --format='%h %s')"
+    done <<<"$all"
+    [ "$matched" -gt 0 ] || echo "no checkout tracks $repo ${ref#refs/heads/}"
+    return "$failed"
+}
+
+workspace_slug() {
+    local branch
+    if [ -n "${WORKSPACE_CHECKOUTS_WORKSPACE:-}" ]; then echo "$WORKSPACE_CHECKOUTS_WORKSPACE"; return; fi
+    if [ -n "${WORKSPACE:-}" ]; then echo "$WORKSPACE"; return; fi
+    branch=$(git -C /workflows/local branch --show-current 2>/dev/null || true)
+    if [ "${branch#workspace/}" != "$branch" ]; then echo "${branch#workspace/}"; return; fi
+    log "cannot tell the workspace slug; set WORKSPACE_CHECKOUTS_WORKSPACE"
+    return 1
+}
+
+snippet_text() {
+    local slug="$1" repo owner name safe hash
+    cat <<'EOF'
+# Written by `workspace-checkouts trowel` (workflows repo, main, bin/workspace-checkouts)
+# from the checkouts registered in /workflows/local/checkouts.yml. Do not edit: each run
+# of workspace-update-checkouts rewrites it.
+#
+# One subject per repository a registered checkout tracks. The DAG matches the push's
+# repository and ref against the checkouts. Settings follow the workspace-update relays
+# in config.yml.
+subjects:
+EOF
+    while IFS= read -r repo; do
+        owner="${repo%/*}" name="${repo#*/}"
+        # Readable, plus a hash of the full name: foo-bar and foo_bar read the same
+        safe=$(echo "$owner-$name" | tr -c 'a-z0-9-\n' '-')
+        hash=$(printf '%s' "$repo" | sha256sum | cut -c1-8)
+        cat <<EOF
+  - name: $slug-checkouts-$safe-$hash
+    subject: github.$owner.$name.push.none
+    transform:
+      payload: '{"REPO": payload.repository.full_name, "REF": payload.ref, "SHA": payload.after}'
+    consumer:
+      deliver_policy: new
+      backoff: [1m, 5m, 15m, 30m]
+    destinations:
+      - name: dagu
+        command:
+          argv:
+            - /usr/local/bin/dagu
+            - enqueue
+            - --config
+            - /etc/dagu/config.yml
+            - --params-stdin
+            - /workflows/main/sub-dags/workspace-update-checkouts.yml
+          timeout: 20s
+EOF
+    done
+}
+
+cmd_trowel() {
+    local dry="$1" confd target all repos r slug text f unsubscribable=0
+    # Global, for the EXIT trap
+    confd="$(dirname "$TROWEL_CONFIG")/conf.d"
+    target="$confd/$SNIPPET"
+    all=$(cmd_list) || { log "registry unreadable; live snippet kept"; return 1; }
+    # A dot separates NATS subject tokens, so the relay cannot publish a repository
+    # whose name holds one under a subject of its own: say so, and fail the run
+    repos=""
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        if [[ "$r" == *.* ]]; then
+            log "$r has a dot in its name, which a Trowel subject cannot match; its checkouts are not updated"
+            unsubscribable=1
+        else
+            repos+="$r"$'\n'
+        fi
+    done < <(cut -f2 <<<"$all" | sort -u)
+    repos="${repos%$'\n'}"
+    if [ -z "$repos" ]; then
+        if [ -e "$target" ]; then
+            if [ "$dry" = 1 ]; then echo "would remove $target"; else rm -f "$target"; echo "removed $target: no checkouts"; fi
+        fi
+        return "$unsubscribable"
+    fi
+    slug=$(workspace_slug)
+    text=$(snippet_text "$slug" <<<"$repos")
+    if [ -f "$target" ] && [ "$(cat "$target")" = "$text" ]; then
+        return "$unsubscribable"
+    fi
+    # Validate the whole configuration as it would be, since one bad snippet stops every relay
+    tmp=$(mktemp -d /tmp/workspace-checkouts.XXXXXXXX)
+    trap 'rm -rf "$tmp"' EXIT
+    cp "$TROWEL_CONFIG" "$tmp/config.yml"
+    mkdir "$tmp/conf.d"
+    if [ -d "$confd" ]; then
+        for f in "$confd"/*.yml "$confd"/*.yaml; do
+            [ -f "$f" ] && [ "$(basename "$f")" != "$SNIPPET" ] && cp "$f" "$tmp/conf.d/"
+        done
+    fi
+    printf '%s\n' "$text" >"$tmp/conf.d/$SNIPPET"
+    if ! out=$("$TROWEL" -config "$tmp/config.yml" -validate 2>&1); then
+        log "the Trowel snippet does not validate, live one kept: $out"
+        return 1
+    fi
+    if [ "$dry" = 1 ]; then
+        printf '%s\n' "$text"
+        return "$unsubscribable"
+    fi
+    f=$(mktemp "$confd/.workspace-checkouts.XXXXXXXX")
+    printf '%s\n' "$text" >"$f"
+    chmod 0644 "$f"
+    mv "$f" "$target"
+    echo "wrote $target for $(echo "$repos" | paste -sd, - | sed 's/,/, /g')"
+    return "$unsubscribable"
+}
+
+case "${1:-}" in
+    list) cmd_list ;;
+    route) cmd_route ;;
+    trowel) cmd_trowel "$([ "${2:-}" = --dry-run ] && echo 1 || echo 0)" ;;
+    -h | --help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" ;;
+    *) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2 ;;
+esac

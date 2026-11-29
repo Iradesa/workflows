@@ -1,0 +1,41 @@
+# Fast-forwards the workspace's registered Git checkouts after a push to the
+# branch they track. /workflows/main and /workflows/local are always registered;
+# /workflows/local/checkouts.yml adds more, by path or glob. bin/workspace-checkouts
+# documents the registry and the rules.
+#
+# The Trowel snippet that workspace-checkouts writes to /etc/trowel/conf.d enqueues
+# it for every push to a repository a registered checkout tracks, with the push's
+# repository, ref and head commit as REPO, REF and SHA. Each run then rewrites the
+# snippet, so a checkout added to the registry gets its subject after the next push
+# to a registered repository, such as the one that adds it to /workflows/local.
+# Enqueue it once with no params to write the snippet from scratch:
+#
+#   dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-update-checkouts.yml
+description: Fast-forward the registered checkouts that track the pushed branch, then refresh their Trowel subscriptions
+
+# Shared with the other workspace-update DAGs, so updates apply one at a time.
+queue: workspace-update
+# Queue every push: "latest" could drop a queued push for a later one to another branch.
+overlap_policy: all
+
+params:
+  - REPO: ""
+  - REF: ""
+  - SHA: ""
+
+timeout_sec: 300
+
+steps:
+  - name: update
+    # One step, so a failed pull fails the run rather than reading as partly
+    # succeeded, and the subscriptions still follow the registry after it. Tags
+    # and the bootstrap run, with no REF, pull nothing.
+    script: |
+      set -u
+      rc=0
+      case "$REF" in
+        refs/heads/?*) workspace-checkouts route || rc=1 ;;
+        *) echo "workspace-update-checkouts: REF '${REF}' is not a branch; nothing to pull" ;;
+      esac
+      workspace-checkouts trowel || rc=1
+      exit "$rc"
