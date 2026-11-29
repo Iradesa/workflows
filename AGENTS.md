@@ -10,6 +10,7 @@ To suggest/request changes, create a worktree branch from `origin/main` and subm
 ../local/             # Local dags, scripts, tests, etc
 ../worktrees/main/    # Worktree for suggesting changes to `main`. Use semantic branch/worktree names.
 ├── bin/              # Re-usable scripts called by dags, on the Dagu PATH
+├── docs/             # Design documents: technical designs, decisions, spikes
 ├── sub-dags/         # Re-usable sub-dags
 ├── skills/           # Skills related to re-usable sub-dags/patterns here.
 │   ├── references/   # Additional documentation for the skill for progressive discovery.

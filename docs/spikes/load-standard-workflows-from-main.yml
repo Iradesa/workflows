@@ -1,0 +1,88 @@
+$schema: https://refinery.systems/ontology/spike
+relationships:
+  informs:
+    - standard-workflows
+    - copy-standard-workflows-from-main
+objective:
+  - Does Dagu's scheduler run a scheduled DAG that is in a subfolder of `dags_dir`?
+  - Can Dagu load a scheduled DAG from a folder outside `dags_dir`, such as the `main` checkout, by `alt_dags_dir`, a linked folder or a linked file?
+  - Can a DAG loaded through a link call a sub-DAG in `alt_dags_dir` by name?
+  - Can two writers fetch into, or fast-forward, the same Git clone at once without a lock of our own?
+  - Can `toha apply --update` roll a template change out to a workspace's branch unattended, and what does it do on a conflict or a new question?
+background:
+  current-design: >-
+    A workflow that every workspace should run reaches a workspace only as a
+    copy in its `workspace/<slug>` branch, made by applying a toha template by
+    hand. Dagu loads DAGs from `dags_dir` (`/workflows/local/dags`) with
+    `dag_discovery.recursive: true`, and sub-DAGs from `alt_dags_dir`
+    (`/workflows/main/sub-dags`).
+  problems:
+    - Whether a standard DAG could live outside the workspace's branch at all was not known.
+    - Whether toha could keep the copies current unattended was not known.
+ideas:
+  - Schedule a DAG that runs every minute from each candidate location, run the scheduler for 100 to 140 seconds, and check for the file the DAG touches.
+  - Apply a toha template from a Git address to a scratch Git repository, then change the template and run `--update` for each case.
+environment:
+  location: >-
+    Scratch folders under `/tmp` in the Kaizen workspace, each with its own
+    Dagu config, data and log folders, removed afterwards. No DAG, config or
+    checkout of the workspace was changed.
+  tools:
+    - Dagu 2.27.0 (`dagu scheduler`, `dagu ls`, `dagu start`)
+    - toha, from brew, through the scripted route (`--answers`)
+  resources:
+    - A scratch template repository and target repository, applied by `file://` address
+findings:
+  subfolder-of-dags-dir:
+    rating: GREEN
+    notes: |
+      A DAG in `dags/_standard/` is listed by `dagu ls` and run by the scheduler with `recursive: true`. `dagu start` and `dagu enqueue` do not search subfolders by name: a standard DAG is started by hand by its path.
+  alt-dags-dir:
+    rating: RED
+    notes: |
+      A scheduled DAG in `alt_dags_dir` is neither listed nor scheduled. `dagu ls` reported "No DAGs found", and the scheduler never ran it.
+  linked-folder:
+    rating: RED
+    notes: |
+      `dags/_standard` as a symlink to a folder outside `dags_dir` loads nothing, with `dag_discovery.symlinks` off or on.
+  linked-file:
+    rating: GREEN
+    notes: |
+      A symlinked DAG file that resolves outside `dags_dir` is refused while `dag_discovery.symlinks` is off, with "DAG file symlink resolves outside the configured DAG directory; enable dag_discovery.symlinks to load it". With `symlinks: true` it is listed and scheduled. An edit to the target file is read through the link with no other step. Neither the workspace's live config nor workspace-ansible's `templates/etc/dagu/config.yml.j2` sets `symlinks` today.
+  linked-dag-calls-a-sub-dag:
+    rating: GREEN
+    notes: |
+      A DAG loaded through a file link in `dags/_standard/` ran a sub-DAG in `alt_dags_dir` by name with `action: dag.run`. Both succeeded.
+  toha-update:
+    rating: AMBER
+    notes: |
+      - Applied from a Git address, `.toha.json` records the template's commit. Applied from a folder, as every workspace's base template is today, it records `commit: null`. `--update` then refuses with "the template has no reproducible revision", and on the Kaizen workspace `--baseline` stops on questions the recorded answers do not settle.
+      - An update merges a changed file and deletes a file the template dropped.
+      - A new required question returns `status: questions` and exit 4, and writes nothing.
+      - A conflict with a local edit returns `status: applied` and exit 0, yet leaves conflict markers in the file and changes `.toha.json`. Only `merge.conflicted` names the conflict.
+  scheduler-catch-up:
+    rating: AMBER
+    notes: |
+      A scheduler starting with a fresh data folder planned 360 catch-up runs of an every-minute DAG that was 6 hours old. The scratch config set no `catchup_window`. The workspace's base config sets `catchup_window: "6h"`, which a DAG inherits when it sets none. In the review of this design, a newly linked DAG with `catchup_window: ""` planned no catch-up runs on fresh state or after a restart.
+  concurrent-git-writers:
+    rating: AMBER
+    notes: |
+      - Fetches are safe. In 30 rounds on Git 2.56, two worktrees of one bare clone fetched at the same moment. One of each pair failed with `cannot lock ref` and changed nothing.
+      - Fast-forward merges are not. The same 30 rounds had two `git merge --ff-only --no-overwrite-ignore --no-autostash` run in one worktree at the same moment. One of each pair failed and the worktree stayed clean, but that timing missed a case. The round-four review held one writer inside Git's ref transaction. The second writer then updated the index and worktree to a later commit before it failed on `HEAD.lock`. That left the checkout dirty (`A  c`), and every later fast-forward refused it. Only one writer should merge a given checkout.
+  config-reload:
+    rating: GREEN
+    notes: |
+      In the review's scratch scheduler, turning `dag_discovery.symlinks` on in the config file had no effect until Dagu restarted. With it on, a replaced link target was read on the next scheduled run with no restart.
+conclusion: >-
+  Met. A standard DAG copied from `main` into a subfolder of `dags_dir`, such
+  as `dags/_standard/`, is listed and scheduled with no Dagu setting. A file
+  link to `main` works too once `dag_discovery.symlinks` is on, but it
+  follows the `/workflows/main` checkout, and two updaters fast-forwarding
+  that checkout at once can leave it stuck. Copying from the repository,
+  where the only write is a fetch, avoids that. Rolling copies out with toha
+  would need every workspace re-applied from a Git address, and an
+  unattended caller that runs toha in a throwaway worktree and checks
+  `merge.conflicted`, because a conflict reports success.
+next-steps:
+  - Set `catchup_window` explicitly on every standard DAG.
+  - Have one writer only for each checkout that automation fast-forwards.
