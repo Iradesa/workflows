@@ -1,0 +1,16 @@
+# Polls the issues and pull requests in /workflows/local/upstream-watches.yml and starts
+# a thread for each one that changed. With no list, it does nothing. See
+# skills/upstream-watch and bin/upstream-watch.
+description: Watch issues and pull requests we raised outside Wyrd Company
+
+schedule: "*/15 * * * *"
+catchup_window: ""
+timeout_sec: 600
+
+steps:
+  - name: poll
+    run: upstream-watch poll
+
+handler_on:
+  failure:
+    run: notify-send --title "upstream-watch failed" --priority high --message "An upstream watch in this workspace failed (Dagu run ${DAG_RUN_ID}); replies may be missed. Run upstream-watch list."

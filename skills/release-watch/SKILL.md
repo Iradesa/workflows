@@ -1,6 +1,6 @@
 ---
 name: release-watch
-description: Use when a workspace should react to a GitHub release or tag, first or third party, or a Dagu DAG needs to run a GitHub workflow and wait, start a T3 thread, wait for an image or package, or send a notification. Covers the watch list, sources, matching, the event a handler gets, writing a handler from the shared steps, replaying, and troubleshooting. Not for version bumps Renovate already makes.
+description: Use when a workspace should react to a GitHub release or tag, first or third party, or a Dagu DAG needs to run a GitHub workflow and wait, start a T3 thread, wait for an image or package, or send a notification. Covers the watch list, sources, matching, the event a handler gets, writing a handler from the shared steps, replaying, and troubleshooting. Not for version bumps Renovate already makes, or issues and pull requests we raised elsewhere (upstream-watch).
 ---
 
 # Release watch

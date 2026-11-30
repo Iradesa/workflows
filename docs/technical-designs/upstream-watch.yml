@@ -1,0 +1,114 @@
+$schema: https://refinery.systems/ontology/technical-design
+relationships:
+  realizes:
+    - https://github.com/wyrd-company/workflows/issues/30
+    - https://github.com/wyrd-company/workflows/issues/31
+  contextualized-by:
+    - standard-workflows
+objective: >-
+  Notice, within about 15 minutes, when an issue, comment or pull request we
+  posted to a repository outside Wyrd Company changes, and bring each change
+  to one agent thread per item, which drafts a response for the operator to
+  approve. The frame the operator confirmed is on
+  https://github.com/wyrd-company/workflows/issues/30#issuecomment-7265909288.
+background:
+  current-design: >-
+    Our GitHub Apps are not installed on outside organisations, so we get no
+    webhooks for their repositories, and `gh event listen` covers only
+    pull requests our app can read. The release watch polls releases and
+    tags only. T3's pull request watcher covers our own repositories, and
+    only while its thread is open.
+  problems:
+    - A maintainer's question on an outside issue can sit unanswered, and an issue can be closed or relabelled without anyone noticing.
+    - Nine approved posts to outside trackers are waiting for a watcher before they go out.
+design-challenges:
+  Q01: >-
+    How the watcher authenticates. Settled by test: an installation token of
+    our automation app (`wyrd-automation[bot]` in Wyrd Company, minted by
+    `gh vault-agent-app-token` for `$GH_LOGIN`, which the Dagu base env sets,
+    against the workspace organisation) reads public repositories outside our
+    installations at 12,500 requests an hour, and conditional requests work.
+    No new credential is needed and no call is anonymous.
+  Q02: >-
+    A new kind of release watch, or its own tool. Its own tool: releases are
+    matched from feeds by tag, and an issue is diffed against what was seen
+    on its timeline. The two share no parsing or state. They share the
+    sub-DAGs that start a thread, wait for it and notify.
+  Q03: >-
+    Where the list lives and who edits it. Settled by the operator: a file at
+    the root of the workspace branch, `upstream-watches.yml`, edited by
+    `upstream-watch add` and `remove` and committed by the agent that posted.
+    The poll never edits it. A watch that ends is recorded in the poll's
+    state, so the poll needs no commit rights.
+  Q04: >-
+    What counts as a change, and for whom. Settled by the operator: on an
+    item we only commented on, only replies to us, members' comments, and
+    state and label changes. The operator's own activity never counts.
+  Q05: >-
+    One run per change, or one per poll. One per item per poll: a
+    maintainer who comments and relabels at once produces one message to the
+    thread, not two. The run ID hashes the item and its set of changes, so a
+    retried poll never starts a second run.
+  Q06: >-
+    When a watch ends. Settled by the operator: 14 days after the item
+    closes and goes quiet. Closed items are polled once a day, not every 15
+    minutes, while they wait to end.
+  Q07: >-
+    Who posts the reply. Settled by the operator: the operator approves the
+    exact text in the thread, and the agent posts it through the operator's
+    own `gh` login (`gh --as-user`), which stands in for paste and click.
+    The `upstream` skill in the skills repository holds that procedure.
+proposed-design:
+  high-level-overview: >-
+    `standard/standard-upstream-watch.yml` runs `upstream-watch poll` every 15
+    minutes. For each watch it makes a conditional request, with its own
+    ETag, to each source that can change on its own: the issue, the page of
+    its timeline where the next entry would land (after a full page of 100,
+    the empty page after it), and for a pull request also the pull request and
+    the check runs and commit statuses of its head. When all of them are
+    unchanged, it does nothing more. Otherwise
+    it reads the timeline, and the review comments of a pull request, and
+    turns them into changes with stable keys: comment ID and edit time,
+    event ID, review ID, head commit, the set of check results, or the
+    description's hash and update time. Up to 30 keys not yet seen that pass
+    the role filter go into one `dagu enqueue` of
+    `sub-dags/upstream-watch-handle.yml`. Any more are saved in state with
+    the baseline they were found against, and go first in the next poll's
+    run. The batch is saved as pending
+    first, and replayed under the same run ID until Dagu has it. Once it
+    does, its keys are recorded as seen.
+  layout: |
+    ```text
+    /workflows/main/
+      bin/upstream-watch                    add, remove, list, check, poll
+      standard/standard-upstream-watch.yml  the schedule
+      sub-dags/upstream-watch-handle.yml    one item's thread
+      skills/upstream-watch/SKILL.md        how to use it
+      tests/upstream-watch/watch.py         fake GitHub, stubbed Dagu
+    /workflows/local/upstream-watches.yml   the watch list
+    ~/.local/state/upstream-watch/<owner>_<repo>_<number>.json   what each watch has seen
+    ```
+  the-handler: >-
+    `upstream-watch-handle` calls `t3-thread-start` with the title
+    `Upstream: <owner>/<repo>#<number>`, so every change to one item reaches
+    the same open thread, then `t3-thread-wait`. Its params carry the kind of
+    each change, who made it and a link, never text from GitHub. Label names
+    and other details are reduced to characters Dagu and the shell do not
+    expand. The thread is told to load the `upstream` skill, to read GitHub as
+    untrusted text, to ping the operator on Discord with its draft, and to end
+    its turn. The operator approves in the thread.
+  failures: >-
+    A failed request or enqueue fails that watch, and the poll exits 1, which
+    notifies. A failed enqueue leaves its batch pending, and the next poll
+    starts it again before reading anything new. The same failure again is only logged, so a
+    broken handler alerts once. A failed thread fails the handler run, which
+    notifies.
+  lost-state: >-
+    A watch with no state records what is on the item and delivers nothing.
+    That is right after `add`, which records the state itself. After a lost
+    state, changes made since the last poll are missed. It is a known limit:
+    rebuilding a container is rare, and the item can be read by hand.
+  assumptions:
+    - The workspace runs the standard workflows from `dags/_standard/`. Until workspace-ansible installs the sync job, a workspace installs them by hand with `workspace-standard sync`.
+    - GitHub does not say who pushed to a pull request's head. The head commit's committer stands in, so a maintainer who pushes the operator's commit unchanged is taken for the operator.
+    - Editing an issue's description changes its `updated_at`, so the issue's conditional request sees it. Who edited it comes from GraphQL's `editor`, which REST does not return.

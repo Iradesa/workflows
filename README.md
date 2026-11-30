@@ -283,6 +283,21 @@ the Trowel snippet. `tests/reactions/reactions.sh` runs `gh-workflow-run` and
 `artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s
 per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-watch sub-DAGs.
 
+## Upstream watch
+
+Issues and pull requests we raise in repositories outside Wyrd Company are listed
+in `/workflows/local/upstream-watches.yml`. The standard workflow
+`standard-upstream-watch` polls them every 15 minutes, and closed ones once a day.
+For each item that changed, it starts `upstream-watch-handle`, which opens or
+reuses one T3 thread per item in the project that raised it. Add a watch with
+`upstream-watch add <url> --project <path>` right after posting.
+[skills/upstream-watch](skills/upstream-watch/SKILL.md) covers what counts as a
+change, when a watch ends, and troubleshooting. The procedure for raising and
+answering outside issues is the `upstream` skill in the skills repository.
+
+Tests: `tests/upstream-watch/watch.py` runs `upstream-watch` against a fake
+GitHub API with `dagu` stubbed.
+
 ## Memory push
 
 Mnemonic commits a project's memories to that project's branch of the `memory`

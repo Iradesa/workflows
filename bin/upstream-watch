@@ -1,0 +1,785 @@
+#!/usr/bin/env -S python3 -I
+"""Watches issues and pull requests we raised outside Wyrd Company and starts a thread
+when they change. See skills/upstream-watch/SKILL.md.
+
+Usage:
+  upstream-watch add <url> --project <path> [--operator <login>] [--note <text>]
+                                      watch an issue or pull request, from now on
+  upstream-watch remove <url>         stop watching it
+  upstream-watch list                 show each watch and what it last saw
+  upstream-watch check                validate the watch list
+  upstream-watch poll [--dry-run]     look for changes and start a thread for each
+                                      watch that has some
+
+The watch list is /workflows/local/upstream-watches.yml ($UPSTREAM_WATCHES). Commit it to
+the workspace branch after add or remove.
+"""
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)(?:[/?#].*)?$")
+LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+MEMBERS = {"OWNER", "MEMBER", "COLLABORATOR"}
+HANDLER_DAG = "/workflows/main/sub-dags/upstream-watch-handle.yml"
+USER_AGENT = "upstream-watch (workflows)"
+DAY = 86400
+RUN_ID_MAX = 63  # Dagu rejects longer run IDs
+SUMMARY_LINES = 30
+
+# Timeline events that count as a change, and what to call them. Events not listed
+# (subscribed, mentioned, committed, head_ref_force_pushed and so on) are ignored: pushes
+# are found from the pull request's head instead, so they can be told apart by author.
+TIMELINE = {
+    "commented": "comment",
+    "reviewed": "review",
+    "labeled": "label added",
+    "unlabeled": "label removed",
+    "closed": "closed",
+    "reopened": "reopened",
+    "merged": "merged",
+    "assigned": "assigned",
+    "unassigned": "unassigned",
+    "milestoned": "milestone set",
+    "demilestoned": "milestone removed",
+    "renamed": "renamed",
+    "locked": "locked",
+    "unlocked": "unlocked",
+    "transferred": "transferred",
+    "cross-referenced": "referenced from",
+    "referenced": "referenced by a commit",
+    "connected": "linked",
+    "marked_as_duplicate": "marked as duplicate",
+    "review_requested": "review requested",
+    "review_request_removed": "review request removed",
+    "ready_for_review": "ready for review",
+    "convert_to_draft": "converted to draft",
+    "base_ref_changed": "base branch changed",
+}
+# On an item we only commented on, only these count, besides comments that pass the
+# reply filter (see relevant()).
+COMMENTER_EVENTS = {"closed", "reopened", "merged", "labeled", "unlabeled"}
+
+
+def env(name, default):
+    return os.environ.get(name) or default
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+class Fail(Exception):
+    pass
+
+
+def now():
+    t = os.environ.get("UPSTREAM_WATCH_NOW")
+    return parse_time(t) if t else datetime.datetime.now(datetime.timezone.utc)
+
+
+def parse_time(t):
+    if not t:
+        return None
+    return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+
+
+def iso(t):
+    return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if t else ""
+
+
+# --- the watch list --------------------------------------------------------
+
+
+def list_path():
+    return env("UPSTREAM_WATCHES", "/workflows/local/upstream-watches.yml")
+
+
+def workspace_orgs():
+    """(org, upstream org): the workspace's own organisation and, on a fork, the one it
+    forks. From the workspace config, with $ORG for a container that has none."""
+    path = env("UPSTREAM_WATCH_WORKSPACE_CONFIG", "/etc/workspace/config.yml")
+    org = upstream = ""
+    if os.path.exists(path):
+        out = subprocess.run(["yq", "-o=json", "[.org, .upstream_org]", path], capture_output=True, text=True)
+        if out.returncode != 0:
+            raise Fail(f"cannot read {path}: {out.stderr.strip()}")
+        org, upstream = [v.strip() if isinstance(v, str) else "" for v in json.loads(out.stdout)]
+    org = org or os.environ.get("ORG", "").strip()
+    if not org:
+        raise Fail(f"cannot tell which organisation is ours: no org in {path} and no $ORG")
+    return org, upstream
+
+
+def own_orgs():
+    return {o.lower() for o in workspace_orgs() if o}
+
+
+def parse_url(url):
+    m = URL_RE.match(url.strip())
+    if not m:
+        raise Fail(f"not a GitHub issue or pull request URL: {url}")
+    owner, repo, _, number = m.groups()
+    if owner.lower() in own_orgs():
+        raise Fail(f"{owner} is ours: T3's pull request watcher and our webhooks cover it")
+    return owner, repo, int(number)
+
+
+def key(owner, repo, number):
+    return f"{owner}/{repo}#{number}".lower()
+
+
+def load_watches(missing_ok=True):
+    path = list_path()
+    if not os.path.exists(path):
+        if missing_ok:
+            return []
+        raise Fail(f"no watch list at {path}")
+    out = subprocess.run(["yq", "-o=json", ".", path], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"{path}: {out.stderr.strip()}")
+    doc = json.loads(out.stdout or "null") or {}
+    raw = doc.get("watches") or []
+    if not isinstance(raw, list):
+        raise Fail(f"{path}: watches must be a list")
+    result, seen, errors = [], set(), []
+    for i, w in enumerate(raw):
+        try:
+            if not isinstance(w, dict):
+                raise Fail("must be a mapping")
+            unknown = set(w) - {"url", "project", "operator", "added", "note"}
+            if unknown:
+                raise Fail(f"unknown fields: {', '.join(sorted(unknown))}")
+            owner, repo, number = parse_url(str(w.get("url", "")))
+            if not w.get("project") or not os.path.isabs(str(w["project"])):
+                raise Fail("project must be an absolute path")
+            if not LOGIN_RE.match(str(w.get("operator", ""))):
+                raise Fail("operator must be a GitHub login")
+            k = key(owner, repo, number)
+            if k in seen:
+                raise Fail(f"duplicate watch of {k}")
+            seen.add(k)
+            result.append({"url": w["url"], "owner": owner, "repo": repo, "number": number,
+                           "key": k, "project": str(w["project"]),
+                           "operator": str(w["operator"]), "added": str(w.get("added", "")),
+                           "note": str(w.get("note", ""))})
+        except Fail as e:
+            errors.append(f"watches[{i}]: {e}")
+    if errors:
+        raise Fail(f"{path}:\n  " + "\n  ".join(errors))
+    return result
+
+
+HEADER = """\
+# Issues and pull requests this workspace raised outside Wyrd Company. upstream-watch
+# polls them (standard-upstream-watch, every 15 minutes) and starts a thread in `project`
+# when one changes. Add and remove entries with `upstream-watch add|remove`, then commit.
+# See /workflows/main/skills/upstream-watch/SKILL.md.
+watches: []
+"""
+
+
+def yq_edit(expr, **values):
+    path = list_path()
+    if not os.path.exists(path):
+        with open(path, "w") as f:
+            f.write(HEADER)
+    e = dict(os.environ)
+    for k, v in values.items():
+        e[k] = v
+    out = subprocess.run(["yq", "-i", expr, path], capture_output=True, text=True, env=e)
+    if out.returncode != 0:
+        raise Fail(f"{path}: {out.stderr.strip()}")
+
+
+# --- GitHub ----------------------------------------------------------------
+
+_token = None
+
+
+def token():
+    """An installation token for $GH_LOGIN, the app identity gh mints for: in Dagu, the
+    automation app the base env names, and in an agent's shell, the one gh infers. It reads public repositories outside our
+    installations, so no call is anonymous."""
+    global _token
+    if _token is None:
+        cmd = os.environ.get("UPSTREAM_WATCH_TOKEN_CMD", "").split()
+        if not cmd:
+            # Without $GH_LOGIN the extension infers the identity, as in an agent's shell
+            login = os.environ.get("GH_LOGIN", "")
+            cmd = ["gh", "vault-agent-app-token"] + (["--login", login] if login else []) + [
+                "--repo", f"{workspace_orgs()[0]}/workflows"]
+        out = subprocess.run(cmd, capture_output=True, text=True)
+        if out.returncode != 0 or not out.stdout.strip():
+            raise Fail(f"cannot mint a GitHub token: {out.stderr.strip() or out.returncode}")
+        _token = out.stdout.strip()
+    return _token
+
+
+def api(path, etag=None):
+    """GET path. Returns (status, body, etag, next path): status 304 has no body."""
+    base = env("UPSTREAM_WATCH_API", "https://api.github.com")
+    url = path if path.startswith("http") else base + path
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT,
+               "Authorization": f"Bearer {token()}", "X-GitHub-Api-Version": "2022-11-28"}
+    if etag:
+        headers["If-None-Match"] = etag
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+            body = json.loads(r.read() or b"null")
+            nxt = re.search(r'<([^>]+)>;\s*rel="next"', r.headers.get("Link", ""))
+            return r.status, body, r.headers.get("ETag", ""), nxt.group(1) if nxt else None
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            return 304, None, etag, None
+        raise Fail(f"GET {path}: HTTP {e.code}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise Fail(f"GET {path}: {e}")
+
+
+def graphql(query, variables):
+    base = env("UPSTREAM_WATCH_API", "https://api.github.com")
+    data = json.dumps({"query": query, "variables": variables}).encode()
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT, "Content-Type": "application/json",
+               "Authorization": f"Bearer {token()}"}
+    try:
+        req = urllib.request.Request(base + "/graphql", data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = json.loads(r.read() or b"null") or {}
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise Fail(f"POST /graphql: {e}")
+    if body.get("errors"):
+        raise Fail(f"POST /graphql: {body['errors'][0].get('message', body['errors'])}")
+    return body.get("data") or {}
+
+
+EDITOR = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) {
+    ... on Issue { editor { login } } ... on PullRequest { editor { login } } } } }"""
+
+
+def editor(w):
+    """Who last edited the item's description: REST does not say."""
+    data = graphql(EDITOR, {"owner": w["owner"], "name": w["repo"], "number": w["number"]})
+    item = ((data.get("repository") or {}).get("issueOrPullRequest") or {})
+    return ((item.get("editor") or {}).get("login")) or ""
+
+
+def api_all(path):
+    sep = "&" if "?" in path else "?"
+    items, nxt = [], f"{path}{sep}per_page=100"
+    while nxt:
+        _, body, _, nxt = api(nxt)
+        items.extend(body or [])
+    return items
+
+
+# --- what changed ----------------------------------------------------------
+
+
+def clean(text, limit=80):
+    """Text from GitHub as it may appear in params: no shell or Dagu expansion characters."""
+    text = re.sub(r"[^A-Za-z0-9 _.,:/#@()+=-]", "_", str(text or ""))
+    return text[:limit]
+
+
+def mentions(body, login):
+    return re.search(rf"(?<![A-Za-z0-9-])@{re.escape(login)}(?![A-Za-z0-9-])", body or "", re.I)
+
+
+def quotes(body, own):
+    """Whether body quotes one of our comments: a whole short comment, or a quoted line
+    long enough to be specific."""
+    for line in (body or "").splitlines():
+        q = line.lstrip().lstrip(">").strip()
+        if line.lstrip().startswith(">") and q and any(
+                q == o.strip() or (len(q) >= 20 and q in o) for o in own):
+            return True
+    return False
+
+
+def actor_of(item):
+    who = item.get("user") or item.get("actor") or item.get("author") or {}
+    return (who.get("login") if isinstance(who, dict) else "") or ""
+
+
+def candidates(w, item_url, timeline, review_comments):
+    """Every change we could report, as dicts with a stable key."""
+    out = []
+    for ev in timeline:
+        name = ev.get("event")
+        if name not in TIMELINE:
+            continue
+        actor = actor_of(ev)
+        when = ev.get("submitted_at") or ev.get("created_at") or ""
+        detail, url = "", ev.get("html_url") or ""
+        if name == "commented":
+            k = f"comment:{ev.get('id')}:{ev.get('updated_at') or when}"
+        elif name == "reviewed":
+            k = f"review:{ev.get('id')}"
+            detail = (ev.get("state") or "").lower().replace("_", " ")
+        elif name == "cross-referenced":
+            src = (ev.get("source") or {}).get("issue") or {}
+            url = src.get("html_url") or ""
+            k = f"xref:{url}:{when}"
+        elif name == "referenced":
+            k = f"ref:{ev.get('commit_id')}"
+            url = ev.get("commit_url") or ""
+        else:
+            k = f"event:{ev.get('id') or name + ':' + when}"
+            if name in ("labeled", "unlabeled"):
+                detail = (ev.get("label") or {}).get("name", "")
+            elif name == "closed":
+                detail = (ev.get("state_reason") or "").replace("_", " ")
+            elif name == "renamed":
+                detail = (ev.get("rename") or {}).get("to", "")
+        if not url:
+            url = f"{item_url}#event-{ev.get('id')}" if ev.get("id") else item_url
+        out.append({"key": k, "event": name, "kind": TIMELINE[name], "actor": actor,
+                    "when": when, "url": url, "detail": detail, "body": ev.get("body") or "",
+                    "association": ev.get("author_association") or "",
+                    "comment_id": ev.get("id") if name == "commented" else None})
+    for c in review_comments:
+        when = c.get("updated_at") or c.get("created_at") or ""
+        out.append({"key": f"review-comment:{c.get('id')}:{when}", "event": "review_comment",
+                    "kind": "review reply" if c.get("in_reply_to_id") else "review comment",
+                    "actor": actor_of(c), "when": when, "url": c.get("html_url") or item_url,
+                    "detail": "", "body": c.get("body") or "",
+                    "association": c.get("author_association") or "",
+                    "comment_id": f"rc{c.get('id')}"})
+    return out
+
+
+def relevant(w, role, c, own):
+    """Whether a change should reach the thread: never our own; on an item we only
+    commented on, only replies to us, members' comments, and state and label changes."""
+    if c["actor"].lower() == w["operator"].lower():
+        return False
+    if role == "author":
+        return True
+    if c["event"] in ("commented", "review_comment"):
+        return (c["association"] in MEMBERS or bool(mentions(c["body"], w["operator"]))
+                or quotes(c["body"], own))
+    return c["event"] in COMMENTER_EVENTS
+
+
+def checks_change(pull, runs, status):
+    """One change when every check on the head commit has finished, or None."""
+    head = pull["head"]["sha"]
+    results = [(r.get("name", ""), r.get("conclusion") or "") for r in runs
+               if r.get("status") == "completed"]
+    if len(results) != len(runs):
+        return None
+    for s in (status or {}).get("statuses") or []:
+        if s.get("state") == "pending":
+            return None
+        results.append((s.get("context", ""), {"error": "failure"}.get(s["state"], s["state"])))
+    if not results:
+        return None
+    bad = sorted(n for n, c in results if c not in ("success", "neutral", "skipped"))
+    digest = hashlib.sha256(json.dumps(sorted(results)).encode()).hexdigest()[:12]
+    detail = f"{len(results) - len(bad)} passed, {len(bad)} not" + (
+        f" ({', '.join(bad[:5])}{', ...' if len(bad) > 5 else ''})" if bad else "")
+    return {"key": f"checks:{head}:{digest}", "event": "checks", "kind": "checks finished",
+            "actor": "", "when": "", "detail": detail,
+            "url": f"{pull['html_url']}/checks?sha={head}", "body": "", "association": ""}
+
+
+# --- state -----------------------------------------------------------------
+
+
+def state_dir():
+    d = env("UPSTREAM_WATCH_STATE", os.path.expanduser("~/.local/state/upstream-watch"))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def state_file(k):
+    return os.path.join(state_dir(), re.sub(r"[^a-z0-9_.-]", "_", k) + ".json")
+
+
+def load_state(k):
+    try:
+        with open(state_file(k)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def save_state(k, st):
+    fd, tmp = tempfile.mkstemp(dir=state_dir(), prefix=".tmp.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, state_file(k))
+
+
+def lock():
+    f = open(os.path.join(state_dir(), ".lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+# --- observing one item ----------------------------------------------------
+
+
+def push_change(w, pull, commit):
+    """New commits on the head. REST does not say who pushed, so the committer stands in:
+    it is who made the commit as it is now, which a cherry-pick or rebase changes. GitHub's
+    own web-flow committer means the commit was made in the browser, by its author."""
+    sha = pull["head"]["sha"]
+    committer = ((commit or {}).get("committer") or {}).get("login", "")
+    who = actor_of({"author": (commit or {}).get("author")}) if committer in ("", "web-flow") else committer
+    return {"key": f"head:{sha}", "event": "push", "kind": "new commits on the head branch",
+            "actor": who, "when": "", "detail": sha[:7], "body": "", "association": "",
+            "url": f"{pull['html_url']}/commits/{sha}"}
+
+
+def observe(w, st):
+    """Reads the item. Returns (info, changes): info is what state keeps, and changes every
+    candidate change, or None when no source changed since st.
+
+    Each source is asked with its own conditional request, since a change to one does not
+    always show in another: a cross-reference does not touch the issue, and a commit status
+    touches neither the pull request nor its check runs."""
+    o, r, n = w["owner"], w["repo"], w["number"]
+    st = st or {}
+    old = st.get("info") or {}
+    tags = dict(st.get("etags") or {})
+    info = dict(old)
+    changed = False
+
+    def ask(name, path, etag_ok=True):
+        nonlocal changed
+        status, body, etag, nxt = api(path, tags.get(name) if etag_ok else None)
+        tags[name] = etag
+        changed = changed or status == 200
+        return body, nxt
+
+    issue, _ = ask("issue", f"/repos/{o}/{r}/issues/{n}")
+    if issue:
+        info.update({"state": issue["state"], "updated_at": issue.get("updated_at") or "",
+                     "closed_at": issue.get("closed_at") or "", "url": issue["html_url"],
+                     "kind": "pull" if issue.get("pull_request") else "issue",
+                     "author": (issue.get("user") or {}).get("login", ""),
+                     "body_hash": hashlib.sha256((issue.get("body") or "").encode()).hexdigest()})
+    # The timeline lists oldest first, so the page where the next entry would land is where
+    # anything new appears: past a full last page, that is the empty page after it. A 304
+    # carries no Link header, so a full last page asked again would not show a new page.
+    page = int(old.get("timeline_page") or 1)
+    _, nxt = ask(f"timeline:{page}", f"/repos/{o}/{r}/issues/{n}/timeline?per_page=100&page={page}")
+    changed = changed or bool(nxt)
+    pull = None
+    if info.get("kind") == "pull":
+        pull, _ = ask("pull", f"/repos/{o}/{r}/pulls/{n}")
+        if pull:
+            info.update({"head": pull["head"]["sha"], "mergeable_state": pull.get("mergeable_state") or "",
+                         "pull_url": pull["html_url"]})
+        same = info.get("head") == old.get("head")
+        ask("checks", f"/repos/{o}/{r}/commits/{info['head']}/check-runs?per_page=100", same)
+        ask("status", f"/repos/{o}/{r}/commits/{info['head']}/status", same)
+    info["etags"] = tags
+    if not changed:
+        return info, None
+    url = info["url"]
+    timeline = api_all(f"/repos/{o}/{r}/issues/{n}/timeline")
+    info["timeline_page"] = len(timeline) // 100 + 1
+    review_comments = api_all(f"/repos/{o}/{r}/pulls/{n}/comments") if info["kind"] == "pull" else []
+    changes = candidates(w, url, timeline, review_comments)
+    if info["kind"] == "pull":
+        if pull is None:
+            _, pull, _, _ = api(f"/repos/{o}/{r}/pulls/{n}")
+        head = pull["head"]["sha"]
+        _, cbody, _, _ = api(f"/repos/{o}/{r}/commits/{head}/check-runs?per_page=100")
+        _, cstat, _, _ = api(f"/repos/{o}/{r}/commits/{head}/status")
+        c = checks_change(pull, (cbody or {}).get("check_runs") or [], cstat)
+        if c:
+            changes.append(c)
+        if old.get("head") and old["head"] != head:
+            _, commit, _, _ = api(f"/repos/{o}/{r}/commits/{head}")
+            changes.append(push_change(w, pull, commit))
+        if info.get("mergeable_state") == "dirty":
+            changes.append({"key": f"conflict:{head}:{pull['base']['sha']}",
+                            "event": "conflict", "kind": "merge conflict", "actor": "",
+                            "when": "", "detail": "", "body": "", "association": "",
+                            "url": url})
+    if issue and old.get("body_hash") and old["body_hash"] != info["body_hash"]:
+        # Keyed by when, so an edit back to an earlier text is still an edit
+        changes.append({"key": f"body:{info['body_hash']}:{info['updated_at']}", "event": "body",
+                        "kind": "description edited", "actor": editor(w), "when": "", "detail": "",
+                        "body": "", "association": "", "url": url})
+    info["own"] = [c["body"] for c in changes if c["actor"].lower() == w["operator"].lower() and c["body"]]
+    # The role is fixed when the watch is added: a transferred item keeps it
+    info["role"] = old.get("role") or (
+        "author" if info.get("author", "").lower() == w["operator"].lower() else "commenter")
+    return info, changes
+
+
+def summary(changes):
+    lines = []
+    for c in changes:
+        detail = f" ({clean(c['detail'])})" if c["detail"] else ""
+        by = f" by @{clean(c['actor'], 40)}" if c["actor"] else ""
+        lines.append(f"- {c['kind']}{detail}{by}: {clean(c['url'], 200)}")
+    return "\n".join(lines)
+
+
+def run_id(w, keys):
+    digest = hashlib.sha256("\0".join([w["key"]] + sorted(keys)).encode()).hexdigest()[:10]
+    slug = re.sub(r"[^a-z0-9-]", "-", w["key"])
+    return f"uw-{slug[:RUN_ID_MAX - 14]}-{digest}"
+
+
+def batch(w, info, changes):
+    """The run for changes: its ID, its params and the keys it delivers."""
+    keys = [c["key"] for c in changes]
+    params = {"URL": info["url"], "REPO": f"{w['owner']}/{w['repo']}", "NUMBER": str(w["number"]),
+              "KIND": info["kind"], "ROLE": info["role"], "OPERATOR": w["operator"],
+              "PROJECT": w["project"], "CHANGES": summary(changes), "COUNT": str(len(changes))}
+    return {"rid": run_id(w, keys), "params": params, "keys": keys}
+
+
+def enqueue(w, b, dry_run):
+    """Starts b's run. Returns an error, or None once Dagu has the run, now or before."""
+    if dry_run:
+        print(f"would start {b['rid']}: {json.dumps(b['params'], sort_keys=True)}")
+        return None
+    cmd = [env("UPSTREAM_WATCH_DAGU", "dagu"), "enqueue", "--config",
+           env("UPSTREAM_WATCH_DAGU_CONFIG", "/etc/dagu/config.yml"),
+           "--run-id", b["rid"], "--params-stdin", env("UPSTREAM_WATCH_HANDLER", HANDLER_DAG)]
+    try:
+        out = subprocess.run(cmd, input=json.dumps(b["params"]), capture_output=True, text=True)
+    except OSError as e:
+        return f"cannot run Dagu: {e}"
+    text = (out.stdout + out.stderr).strip()
+    if out.returncode == 0 or "already exists" in text:
+        print(f"{w['key']}: {len(b['keys'])} changes -> {b['rid']}")
+        return None
+    return f"enqueue failed: {text.splitlines()[-1] if text else out.returncode}"
+
+
+def ended(info, at):
+    """Closed, and quiet for the quiet period since it closed or last changed."""
+    if info.get("state") != "closed":
+        return False
+    last = max(filter(None, [parse_time(info.get("closed_at")), parse_time(info.get("updated_at")),
+                             parse_time(info.get("last_change"))]), default=None)
+    quiet = int(env("UPSTREAM_WATCH_QUIET_DAYS", "14")) * DAY
+    return last is not None and (at - last).total_seconds() >= quiet
+
+
+def poll_one(w, dry_run):
+    """Returns an error for the poll to report, or None.
+
+    A batch is saved as pending before Dagu is asked to run it, and replayed under the
+    same run ID until Dagu has it, so a crash or failure between the two neither loses
+    the batch nor starts it twice."""
+    st = load_state(w["key"])
+    at = now()
+    if st and st.get("ended"):
+        return None
+    if st and (st.get("info") or {}).get("state") == "closed" and not (st.get("pending") or st.get("overflow")):
+        last = parse_time(st.get("last_poll"))
+        every = int(env("UPSTREAM_WATCH_CLOSED_EVERY", str(DAY)))
+        if last and (at - last).total_seconds() < every:
+            return None
+    first = st is None
+    st = st or {}
+    seen = set(st.get("seen") or [])
+
+    def save():
+        st["seen"] = sorted(seen)
+        if not dry_run:
+            save_state(w["key"], st)
+
+    def failed(error):
+        report = None if error == st.get("error") else error
+        st["error"] = error
+        st["last_poll"] = iso(at)
+        save()
+        return report
+
+    if st.get("pending"):
+        error = enqueue(w, st["pending"], dry_run)
+        if error:
+            return failed(error)
+        st.pop("pending")
+        st.setdefault("info", {})["last_change"] = iso(at)
+    info, changes = observe(w, st)
+    tags = info.pop("etags")
+    own = info.pop("own", [])
+    if changes is not None:
+        fresh = [c for c in changes if c["key"] not in seen]
+        if first:
+            log(f"{w['key']}: first look; recording {len(fresh)} existing changes as seen")
+            todo = []
+        else:
+            todo = [c for c in fresh if relevant(w, info["role"], c, own)]
+        seen.update(c["key"] for c in fresh)
+    else:
+        todo = []
+    # Changes beyond one run's worth wait in state for the next poll, saved with the
+    # baseline they were found against, since some (a push, an edit) are not found again
+    queued = {c["key"] for c in todo}
+    todo = [c for c in st.get("overflow") or [] if c["key"] not in queued] + todo
+    st["overflow"] = [dict(c, body="") for c in todo[SUMMARY_LINES:]]
+    todo = todo[:SUMMARY_LINES]
+    if not st["overflow"]:
+        st.pop("overflow")
+    if todo:
+        b = batch(w, info, todo)
+        st["pending"] = b
+        st.update({"info": info, "etags": tags, "url": w["url"]})
+        save()
+        error = enqueue(w, b, dry_run)
+        if error:
+            return failed(error)
+        st.pop("pending")
+        info["last_change"] = iso(at)
+    st.update({"url": w["url"], "info": info, "etags": tags, "last_poll": iso(at)})
+    st.pop("error", None)
+    if not st.get("overflow") and ended(info, at):
+        st["ended"] = iso(at)
+        print(f"{w['key']}: closed and quiet; watch ended")
+    save()
+    return None
+
+
+# --- commands --------------------------------------------------------------
+
+
+def cmd_poll(dry_run):
+    watches = load_watches()
+    held = lock()
+    failed = []
+    for w in watches:
+        try:
+            err = poll_one(w, dry_run)
+        except Fail as e:
+            err = str(e)
+        except Exception as e:  # a bug for one watch must not stop the others
+            err = f"unexpected {e!r}"
+        if err:
+            log(f"{w['key']}: {err}")
+            failed.append(w["key"])
+    held.close()
+    if failed:
+        raise Fail(f"failed watches: {', '.join(failed)}")
+
+
+def operator_login():
+    out = subprocess.run(["gh", "--as-user", "api", "user", "-q", ".login"],
+                         capture_output=True, text=True)
+    login = out.stdout.strip()
+    if out.returncode != 0 or not LOGIN_RE.match(login):
+        raise Fail("no --operator given and no operator gh login to read it from")
+    return login
+
+
+def cmd_add(args):
+    url, project, operator, note = None, None, None, ""
+    it = iter(args)
+    for a in it:
+        if a == "--project":
+            project = next(it, None)
+        elif a == "--operator":
+            operator = next(it, None)
+        elif a == "--note":
+            note = next(it, "")
+        elif url is None:
+            url = a
+        else:
+            raise Fail(f"unexpected argument {a}")
+    if not url or not project:
+        raise Fail("usage: upstream-watch add <url> --project <path> [--operator <login>]")
+    if not os.path.isabs(project):
+        raise Fail("--project must be an absolute path")
+    owner, repo, number = parse_url(url)
+    k = key(owner, repo, number)
+    if any(w["key"] == k for w in load_watches()):
+        print(f"{k} is already watched")
+        return
+    operator = operator or env("UPSTREAM_WATCH_OPERATOR", "") or operator_login()
+    w = {"owner": owner, "repo": repo, "number": number, "key": k, "operator": operator,
+         "url": url, "project": project}
+    held = lock()
+    info, changes = observe(w, None)
+    tags = info.pop("etags")
+    info.pop("own", None)
+    canonical = info.get("pull_url") or info["url"]
+    st = {"url": canonical, "info": info, "seen": sorted(c["key"] for c in changes or []),
+          "last_poll": iso(now()), "etags": tags}
+    entry = {"url": canonical, "project": project, "operator": operator,
+             "added": now().date().isoformat()}
+    if note:
+        entry["note"] = note
+    yq_edit(".watches += [env(ENTRY) | ... style=\"\"]", ENTRY=json.dumps(entry))
+    save_state(k, st)
+    held.close()
+    print(f"watching {canonical} ({info['kind']}, {info['role']}) for {project}")
+    print(f"commit {list_path()} to the workspace branch")
+
+
+def cmd_remove(url):
+    owner, repo, number = parse_url(url)
+    k = key(owner, repo, number)
+    watches = load_watches()
+    match = [w for w in watches if w["key"] == k]
+    if not match:
+        raise Fail(f"{k} is not watched")
+    yq_edit(".watches |= map(select(.url != strenv(URL)))", URL=match[0]["url"])
+    try:
+        os.remove(state_file(k))
+    except FileNotFoundError:
+        pass
+    print(f"stopped watching {k}; commit {list_path()} to the workspace branch")
+
+
+def cmd_list():
+    for w in load_watches():
+        st = load_state(w["key"]) or {}
+        info = st.get("info") or {}
+        status = ("ended " + st["ended"][:10]) if st.get("ended") else (info.get("state") or "not polled")
+        err = f"  error: {st['error']}" if st.get("error") else ""
+        print(f"{w['url']}  {info.get('kind', '?')}  {status}  last poll {st.get('last_poll', '-')}"
+              f"  -> {w['project']}{err}")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    dry = "--dry-run" in rest
+    rest = [a for a in rest if a != "--dry-run"]
+    try:
+        if cmd == "check":
+            print(f"{len(load_watches(missing_ok=False))} watches ok")
+        elif cmd == "poll":
+            cmd_poll(dry)
+        elif cmd == "add":
+            cmd_add(rest)
+        elif cmd == "remove" and len(rest) == 1:
+            cmd_remove(rest[0])
+        elif cmd == "list":
+            cmd_list()
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except Fail as e:
+        log(str(e))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
