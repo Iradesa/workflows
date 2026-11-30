@@ -49,7 +49,7 @@ proposed-design:
     file into each workspace's `/workflows/local/dags/_standard/`, a folder
     Git ignores and the job owns. The job runs on every push to `main`, every
     5 minutes as a backstop, and once when a workspace is created. It reads
-    `main` from the repository with one fetch and never merges a checkout,
+    `main` through a Git ref of its own and never merges a checkout,
     so it cannot leave a checkout half-updated. It is the only writer of
     `dags/_standard/`, and Dagu runs it one copy at a time, so its runs cannot
     collide with each other. A workspace keeps its own DAGs in the rest of
@@ -80,25 +80,27 @@ proposed-design:
     run is active is skipped, and an enqueued run waits for it. Its script is short and changes only
     with workspace-ansible:
 
-    1. `git fetch origin main` in `/repos/workflows.git`, cut off after 60
-       seconds. This moves only the `origin/main` ref, which Git updates
-       under its own ref lock. If another updater's fetch holds that lock,
-       the fetch fails and changes nothing, and the job carries on with the
-       ref it has.
-    2. Read `bin/workspace-standard` from `origin/main` with `git show` into
-       a temporary file and run `sync` with it, naming the commit. The logic
-       therefore comes from the same commit as the files it copies, and does
-       not depend on what the `/workflows/main` checkout is at.
+    1. Fetch `main` in `/repos/workflows.git` into
+       `refs/workspace-standard/main`. Use `--refmap=` with the explicit
+       refspec to leave the legacy updater's `origin/main` ref alone. Retry
+       a failed fetch once after a short pause, within a 60-second fetch
+       budget.
+    2. Resolve the job's ref to a commit. Read `bin/workspace-standard` from
+       that commit with `git show` into a temporary file and run `sync` with
+       the same commit. The helper and copies then come from the same commit,
+       regardless of the `/workflows/main` checkout.
 
-    The job exits 1, and notifies, when the fetch failed or `sync` reported a
-    problem. Its next run is the retry.
+    If both fetch attempts fail, the job uses its cached ref when available
+    and exits 1 unless the cached commit contains the pushed `SHA` and sync
+    succeeds. A sync error also exits 1. Dagu notifies on failure and retries
+    on its next scheduled run.
   triggers: >-
     Three things start the job.
 
     - A push to `main`. workspace-ansible adds a Trowel relay for the
       workflows repository whose destination is `dagu enqueue` of
       `/workflows/local/dags/_managed/workspace-standard.yml`, with the push's
-      `REF`. The job skips a push to any other branch, as
+      `REF` and `SHA`. The job skips a push to any other branch, as
       `workspace-update-workflows` does. A push that arrives while a run is
       queued or running waits for it: each run copies whatever `main` is at
       then.
@@ -106,7 +108,8 @@ proposed-design:
       run, and the workspaces still on the legacy relay.
     - workspace-ansible runs the same script directly when it creates a
       workspace, before Dagu starts, so every standard workflow is in place
-      before anything is scheduled.
+      before anything is scheduled. A seed failure warns and allows Dagu to
+      start and retry on schedule.
   sync: >-
     `workspace-standard sync <commit>` makes `dags/_standard/` match
     `standard/` at that commit. For each `standard-<name>.yml` there, it
@@ -134,11 +137,11 @@ proposed-design:
   concurrency: >-
     The job is the only writer of `dags/_standard/`, and Dagu runs one copy
     at a time, its scheduled and enqueued runs alike. The playbook's direct
-    run happens only before Dagu starts. The job's only Git write is the
-    fetch of `origin/main`. A fetch that loses a ref lock to another updater
-    fails cleanly. The round-four review reproduced that a fast-forward
-    merge can lose its lock after it has changed the index and worktree,
-    leaving the checkout dirty, and the job does not merge any checkout.
+    run happens only before Dagu starts. The job fetches into
+    `refs/workspace-standard/main`, so it shares no ref lock with the legacy
+    updater's fetch of `origin/main`. The round-four review reproduced that
+    a fast-forward merge can lose its lock after it has changed the index
+    and worktree, leaving the checkout dirty. The job merges no checkout.
 
     That race still exists between the two updaters that already
     fast-forward `/workflows/main` in Kaizen, `workspace-update-workflows`

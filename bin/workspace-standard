@@ -167,7 +167,11 @@ def sync(repo, dags, revision):
         write_if_changed(installed / name, copy_contents(repo, commit, name))
 
     for name, path in clashes.items():
-        log(f"{name} skipped for a clash with {path}. Rename the workspace DAG to install the standard copy.")
+        log(
+            f"{name} skipped for a clash with {path}. "
+            "Rename the workspace DAG file if its stem matches, and change its "
+            "declared name if that matches."
+        )
 
     for path in sorted(installed.iterdir()):
         if path.name == ".commit":
