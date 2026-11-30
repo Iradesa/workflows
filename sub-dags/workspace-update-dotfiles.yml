@@ -33,8 +33,11 @@ env:
   - BAO_ADDR: ${BAO_ADDR}
   - NPM_CONFIG_PREFIX: ${NPM_CONFIG_PREFIX}
   # run_after_gh-extensions.sh calls the gh shim outside a repository, where it
-  # cannot take the owner from a remote (as in workspace-ansible's container.yml)
-  - GH_OWNER: wyrd-company
+  # cannot take the owner from a remote (as in workspace-ansible's container.yml,
+  # which uses the workspace's org). ORG is the workspace's org, exported by the
+  # devcontainer into the Dagu service's environment, so a fork's owner is used
+  # on a workspace that runs on forks.
+  - GH_OWNER: ${ORG}
 
 steps:
   - name: chezmoi-update
