@@ -8,7 +8,9 @@ import copy
 import hashlib
 import http.server
 import json
+import atexit
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,14 @@ import threading
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get("UPSTREAM_WATCH_BIN") or os.path.join(ROOT, "bin", "upstream-watch")
 OP = "boblangley"
+
+# Every case's folder goes under one scratch folder, removed at exit, pass or fail.
+# UPSTREAM_WATCH_KEEP_TMP=1 keeps it for debugging and prints where it is.
+TMP = tempfile.mkdtemp(prefix="uw-")
+if os.environ.get("UPSTREAM_WATCH_KEEP_TMP") == "1":
+    atexit.register(lambda: print(f"kept test folders in {TMP}", file=sys.stderr))
+else:
+    atexit.register(shutil.rmtree, TMP)
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
@@ -97,7 +107,7 @@ class Case:
     def __init__(self, name, kind="issue", author=OP):
         global case
         case = name
-        self.dir = tempfile.mkdtemp(prefix=f"uw-{name}-")
+        self.dir = tempfile.mkdtemp(prefix=f"{name}-", dir=TMP)
         self.n = 7
         self.issue = {"number": 7, "state": "open", "html_url": f"https://github.com/acme/tool/{'pull' if kind == 'pull' else 'issues'}/7",
                       "updated_at": "2026-11-20T00:00:00Z", "closed_at": None, "body": "the report",
