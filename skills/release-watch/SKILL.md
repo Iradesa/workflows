@@ -9,6 +9,7 @@ A workspace lists the repositories it cares about in `/workflows/local/release-w
 
 | Part | Where | What it does |
 | --- | --- | --- |
+| `standard-release-watch` | `standard/` | Schedules polling every 15 minutes in every workspace |
 | `release-watch-poll` | `sub-dags/` | Reads each feed-sourced watch's Atom feed, starts handlers for new matches, rewrites the Trowel snippet |
 | `release-watch-route` | `sub-dags/` | Routes one `release.published` webhook to webhook-sourced watches |
 | `release-watch` | `bin/` | Both of the above, plus `check`, `replay`, `newer`, `run-id` and `--dry-run` |
@@ -26,7 +27,11 @@ Once per workspace, from a worktree of its `workspace/<slug>` branch:
 toha apply /workflows/main/skills/release-watch <worktree> --trust
 ```
 
-It adds `dags/release-watch.yml` (the schedule, every 15 minutes), an empty `release-watches.yml`, and `wiki/release-watch.md`. Merge it like any local workflow change.
+The template adds an empty `release-watches.yml` and `wiki/release-watch.md`.
+Merge them like any local workflow change. When the watch list is absent, the
+standard scheduler skips polling and Trowel updates, and webhook routing does
+nothing. A malformed watch list fails the run. To remove an existing Trowel
+relay, keep the file and set `watches: []`.
 
 ## Add a watch
 

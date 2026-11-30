@@ -4,12 +4,7 @@
 # that gap so the nightly Kaizen run can read every workspace's memories from the
 # remote. bin/memory-push does the work. See skills/memory-push.
 #
-# A workspace schedules it from a local DAG, which the skill's Toha template (and the
-# workflows template for new workspaces) adds:
-#   schedule: "30 0 * * *"
-#   steps: [{action: dag.run, with: {dag: memory-push-run}}]
-# The local DAG is named memory-push, so this one cannot be: a name in dags/ wins over
-# one in sub-dags/, and the local DAG would run itself.
+# Scheduled by standard/standard-memory-push.yml.
 #
 # By hand, to see what it would do first:
 #   dagu start /workflows/main/sub-dags/memory-push-run.yml -- DRY_RUN=1

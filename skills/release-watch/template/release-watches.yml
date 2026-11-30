@@ -1,6 +1,7 @@
-# GitHub releases and tags this workspace reacts to. release-watch-poll (scheduled by
-# dags/release-watch.yml) reads it; see /workflows/main/skills/release-watch/SKILL.md
-# for every field. Check it with: release-watch check
+# GitHub releases and tags this workspace reacts to. The standard-release-watch
+# workflow reads this list every 15 minutes. See
+# /workflows/main/skills/release-watch/SKILL.md for every field.
+# Run release-watch check to validate the list.
 #
 # watches:
 #   - name: t3code-stable            # unique in this workspace: a-z, 0-9, - and _

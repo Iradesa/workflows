@@ -1,0 +1,17 @@
+description: Push every memory store in the workspace to its upstream on GitHub
+
+# Before the nightly Kaizen collection at 01:00 UTC.
+schedule: "30 0 * * *"
+catchup_window: ""
+
+params:
+  # "1" fetches and reports what would be rebased and pushed.
+  - DRY_RUN: ""
+
+steps:
+  - name: push
+    action: dag.run
+    with:
+      dag: memory-push-run
+      params:
+        DRY_RUN: ${DRY_RUN}

@@ -1,0 +1,18 @@
+description: Poll watched GitHub release and tag feeds and start their handlers
+
+schedule: "*/15 * * * *"
+catchup_window: ""
+
+params:
+  - WATCHES: /workflows/local/release-watches.yml
+
+steps:
+  - name: poll
+    # An older shared release-watch script fails without a watch list.
+    preconditions:
+      - condition: 'test -e "$WATCHES"'
+    action: dag.run
+    with:
+      dag: release-watch-poll
+      params:
+        WATCHES: ${WATCHES}

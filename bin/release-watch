@@ -11,7 +11,8 @@ Usage:
   release-watch run-id WATCH TAG      print the run ID a delivery of TAG gets (from the watch list)
 
 The watch list is YAML, by default /workflows/local/release-watches.yml; the
-skill skills/release-watch/SKILL.md documents its fields. Each match enqueues
+skill skills/release-watch/SKILL.md documents its fields. With no watch list,
+poll, route and trowel exit successfully without doing any work. Each match enqueues
 the watch's handler DAG with a fixed run ID, rw-<watch>-<tag>-<hash>. Dagu refuses
 an ID it already has, so a tag reaches a handler once, whichever source saw it
 first. A tag is recorded as delivered only after Dagu accepts or refuses the ID.
@@ -84,15 +85,30 @@ class Fail(Exception):
 # --- watch list ------------------------------------------------------------
 
 
-def load_watches():
+def load_watches(*, allow_missing=False):
     path = env("RELEASE_WATCHES", "/workflows/local/release-watches.yml")
-    if not os.path.exists(path):
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        if allow_missing:
+            return None
         raise Fail(f"no watch list at {path}")
+    except OSError as e:
+        raise Fail(f"{path}: {e.strerror}") from e
     out = subprocess.run(["yq", "-o=json", ".", path], capture_output=True, text=True)
     if out.returncode != 0:
         raise Fail(f"{path}: {out.stderr.strip()}")
-    doc = json.loads(out.stdout or "null") or {}
-    watches = doc.get("watches") or []
+    try:
+        doc = json.loads(out.stdout or "null")
+    except ValueError as e:
+        raise Fail(f"{path}: {e}") from e
+    if doc is None:
+        return []
+    if not isinstance(doc, dict):
+        raise Fail(f"{path}: watch list must be a mapping")
+    watches = doc.get("watches")
+    if watches is None:
+        return []
     if not isinstance(watches, list):
         raise Fail(f"{path}: watches must be a list")
     seen, result, errors = set(), [], []
@@ -649,7 +665,9 @@ def notify(title, message, url=""):
 
 
 def cmd_poll(dry_run):
-    watches = load_watches()
+    watches = load_watches(allow_missing=True)
+    if watches is None:
+        return
     held = lock()
     failed = []
     for w in watches:
@@ -795,8 +813,11 @@ def cmd_route(dry_run):
     if os.environ.get("DRAFT") == "true":
         print(f"{repo} {tag}: draft, ignored")
         return
+    watch_list = load_watches(allow_missing=True)
+    if watch_list is None:
+        return
     pre = os.environ.get("PRERELEASE", "")
-    watches = [w for w in load_watches()
+    watches = [w for w in watch_list
                if "webhook" in w["source"] and w["repo"].lower() == repo.lower()]
     if not watches:
         print(f"{repo} {tag}: no webhook watch")
@@ -903,7 +924,10 @@ def snippet_text(owners, slug):
 
 
 def cmd_trowel(dry_run):
-    owners = sorted({w["repo"].split("/")[0] for w in load_watches() if "webhook" in w["source"]})
+    watches = load_watches(allow_missing=True)
+    if watches is None:
+        return
+    owners = sorted({w["repo"].split("/")[0] for w in watches if "webhook" in w["source"]})
     config = env("RELEASE_WATCH_TROWEL_CONFIG", "/etc/trowel/config.yml")
     confd = os.path.join(os.path.dirname(config), "conf.d")
     target = os.path.join(confd, SNIPPET)

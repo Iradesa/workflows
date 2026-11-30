@@ -1,13 +1,5 @@
 name: release-watch
-description: Add release watching to a workspace's local workflows (schedule, watch list, wiki page)
-
-interview:
-  - id: schedule
-    type: text
-    prompt: Poll schedule (cron)
-    description: How often release-watch-poll reads the feeds
-    default: "*/15 * * * *"
-    required: true
+description: Add a release watch list and wiki page to a workspace's local workflows
 
 messages:
   before-apply: |

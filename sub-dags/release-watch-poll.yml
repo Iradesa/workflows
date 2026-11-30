@@ -3,9 +3,7 @@
 # then rewrites the Trowel snippet for its webhook-sourced watches. See bin/release-watch
 # and skills/release-watch.
 #
-# A workspace schedules it from a local DAG, which the skill's Toha template adds:
-#   schedule: "*/15 * * * *"
-#   steps: [{action: dag.run, with: {dag: release-watch-poll}}]
+# Scheduled by standard/standard-release-watch.yml.
 description: Poll watched GitHub release and tag feeds and start their handlers
 
 params:

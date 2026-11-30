@@ -1,19 +1,19 @@
 ---
 name: memory-push
-description: Use when memory commits sit on a project branch that never reached GitHub, when the nightly Kaizen run cannot read a workspace's memories, or when adding or changing the nightly memory push in a workspace. Covers what memory-push pushes, how it treats uncommitted files, conflicts and branches with no upstream, adding it to a workspace, and reading and fixing a run. Not for saving or searching memories (the mnemonic tools).
+description: Use when memory commits sit on a project branch that never reached GitHub or when the nightly Kaizen run cannot read a workspace's memories. Covers the standard nightly schedule, what memory-push pushes, how it treats uncommitted files, conflicts and branches with no upstream, and reading and fixing a run. Not for saving or searching memories (the mnemonic tools).
 ---
 
 # Memory push
 
 Memory lives in one repository, `wyrd-company/memory`. Its `main` branch is the shared vault, cloned at `~/mnemonic-vault`. Each project's memories are a branch (`<workspace>/<project>`) checked out as a worktree of the bare clone `/repos/memory.git`. Mnemonic's `mutationPushMode` is `main-only`, so only the vault's `main` is pushed when a memory is saved. A project branch commits locally and stays there: nothing on GitHub shows it, so Dreaming, the nightly Kaizen run, cannot read it.
 
-`memory-push` closes that gap. A local DAG runs it every night.
+`standard-memory-push` runs in every workspace at 00:30 UTC, ahead of the 01:00 Kaizen collection.
 
 | Part | Where | What it does |
 | --- | --- | --- |
 | `memory-push` | `bin/` | Finds every store, rebases the ones that are behind, pushes the ones that are ahead, prints a line each |
 | `memory-push-run` | `sub-dags/` | Runs the script as one step, notifies when it fails; param `DRY_RUN` |
-| `dags/memory-push.yml` | the workspace's `workflows/local` | The schedule, 00:30 UTC |
+| `standard-memory-push` | `standard/` | Schedules the nightly push |
 
 ## What it does to each store
 
@@ -51,23 +51,13 @@ memory-push: 3 store(s): 1 ok, 1 skipped, 1 failed
 
 | To | Do |
 | --- | --- |
-| See what a run would do | `dagu start memory-push -- DRY_RUN=1` or `memory-push --dry-run`. It fetches, so it updates each store's remote-tracking ref (`refs/remotes/origin/...`), but changes no branch, file or remote |
-| Run it now | `dagu start memory-push` |
+| See what a run would do | `dagu start standard-memory-push -- DRY_RUN=1` or `memory-push --dry-run`. It fetches, so it updates each store's remote-tracking ref (`refs/remotes/origin/...`), but changes no branch, file or remote |
+| Run it now | `dagu start standard-memory-push` |
 | Fix a `FAILED` store | Read its line: the run prints why. Every night retries it, so a store that stays failed (a conflict, a merge commit, a collision, a missing push permission) fails every night until fixed |
 | Fix a conflict | In the store: `git fetch`, `git rebase @{u}`, resolve, `git rebase --continue`. The next run pushes it |
 | Fix `uncommitted files collide` | Commit or move the named file in the store, which the thread that is writing it should do. The next run retries |
 | Publish a store that has no upstream | `git push -u origin <branch>` from the store, as its operator. It is a deliberate step: a branch with no upstream may be a handoff nobody wants published |
 
 Unattended it runs as `wyrd-automation[bot]`: Dagu's base config sets `GIT_OPERATOR=automation`, and the credential helper there turns the stores' `git@github.com:` remote into HTTPS. The bot needs push access to `wyrd-company/memory`. A run that fails on every store with a permission error is that grant missing.
-
-## Add it to a workspace
-
-New workspaces get it from the workflows template. For an existing one, from a worktree of its `workspace/<slug>` branch:
-
-```sh
-toha apply /workflows/main/skills/memory-push <worktree> --trust
-```
-
-It adds `dags/memory-push.yml` (default `30 0 * * *`; Dagu schedules in UTC) and `wiki/memory-push.md`. Merge it like any local workflow change. Keep the time before the run that reads the remote: Kaizen's `kaizen-collect` starts at 01:00.
 
 The test is `tests/memory-push/push.sh`: it builds temporary repositories for the remote, the bare clone with worktrees and the vault, and covers up to date, ahead, behind, conflict, no upstream, detached HEAD, uncommitted files, collisions, a refused push, a failed fetch and the dry run.

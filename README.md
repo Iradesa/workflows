@@ -253,9 +253,11 @@ Tests:
 ## Release watch
 
 A workspace reacts to GitHub releases and tags of any repository it lists in
-`/workflows/local/release-watches.yml`. `release-watch-poll` reads each watch's
-Atom feed on a schedule; webhooks for `wyrd-company` repositories arrive through a
-Trowel snippet that the poll writes and route through `release-watch-route`.
+`/workflows/local/release-watches.yml`.
+[`standard-release-watch`](standard/standard-release-watch.yml) runs
+`release-watch-poll` every 15 minutes when that file exists. Webhooks for
+`wyrd-company` repositories arrive through a Trowel snippet that the poll writes
+and route through `release-watch-route`.
 Either way the watch's handler DAG starts once per tag: its run ID is fixed per
 watch, repository and tag, and Dagu refuses an ID it already has.
 
@@ -269,7 +271,7 @@ Handlers are built from shared steps, each usable from any DAG:
 
 [skills/release-watch](skills/release-watch/SKILL.md) covers the watch list, the
 event a handler receives, a handler skeleton, replaying and troubleshooting. Its
-Toha template adds the schedule, the watch list and a wiki page to a workspace:
+Toha template adds the watch list and a wiki page to a workspace:
 
 ```sh
 toha apply /workflows/main/skills/release-watch <worktree of workspace/<slug>> --trust
@@ -279,7 +281,9 @@ Tests: `tests/release-watch/watch.sh` runs `release-watch` against `file://`
 fixtures (recorded T3 Code feeds and generated ones) with `dagu` and `notify-send`
 stubbed. It covers parsing, first polls, the latest link, prereleases, coalescing,
 the feed gap, failed and duplicate enqueues and their pending retries, replay, webhook routing and
-the Trowel snippet. `tests/reactions/reactions.sh` runs `gh-workflow-run` and
+the Trowel snippet. `tests/release-watch/standard-dag.sh` verifies the standard
+schedule with an older shared script in an isolated Dagu run.
+`tests/reactions/reactions.sh` runs `gh-workflow-run` and
 `artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s
 per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-watch sub-DAGs.
 
@@ -312,9 +316,8 @@ upstream is skipped and reported; a rebase that would lose a change (a merge
 commit's own edits) fails the store instead of moving it. One line per store, and the run fails when any
 store failed.
 
-The workflows template adds `dags/memory-push.yml`, nightly at 00:30 UTC, to new
-workspaces; an existing one adds it with
-`toha apply /workflows/main/skills/memory-push <worktree> --trust`.
+[`standard-memory-push`](standard/standard-memory-push.yml) runs in every workspace
+nightly at 00:30 UTC.
 [skills/memory-push](skills/memory-push/SKILL.md) has the details.
 
 Test: `tests/memory-push/push.sh` builds temporary repositories (a remote, the bare
