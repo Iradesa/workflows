@@ -26,15 +26,20 @@ skipped for a clash with a workspace DAG. It exits 0 when current, 1 for
 differences, local errors, or invalid usage, and 2 when it cannot determine
 the remote state.
 
-To install the DAGs from the local clone's `origin/main` by hand while the
-scheduled sync is idle, run:
+To install the DAGs by hand while the scheduled run is idle, enqueue the
+workspace's job by its full path (Dagu 2.27 does not find DAGs in subfolders
+by name):
 
 ```sh
-git -C /repos/workflows.git fetch origin main
-/workflows/main/bin/workspace-standard sync origin/main
+dagu enqueue --config /etc/dagu/config.yml /workflows/local/dags/_managed/workspace-standard.yml
 ```
 
-Sync also accepts a commit ID already in `/repos/workflows.git`. It reports
+The job fetches `main` into its own ref, `refs/workspace-standard/main`, and
+leaves `origin/main` to the legacy `workspace-update-workflows` fetch. See
+[`the-job`](docs/technical-designs/standard-workflows.yml) in the design. Do
+not fetch or sync `origin/main` by hand.
+
+`workspace-standard sync` also accepts a commit ID already in `/repos/workflows.git`. It reports
 clashes by filename stem or declared DAG name and exits 1 until the
 workspace resolves the clash.
 
