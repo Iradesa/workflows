@@ -4,8 +4,45 @@ This is the `main` branch of the `workflows` repo. It contains:
 
 - re-useable sub-dags
 - re-useable scripts
+- standard workflows for every workspace
 - a [toha](https://github.com/wyrd-company/toha) template for initializing new workspace branches
 - sub-dag tests
+
+## Standard workflows
+
+Complete workflows for every workspace live in [`standard/`](standard/).
+[`bin/workspace-standard`](bin/workspace-standard) installs copies under
+`/workflows/local/dags/_standard/` and records the source commit in `.commit`.
+Edit the source workflow in `main` to change a copy.
+
+To check the copies against GitHub's `main`, run:
+
+```sh
+/workflows/main/bin/workspace-standard status
+```
+
+Status prints both commit IDs and whether each DAG is copied, missing, or
+skipped for a clash with a workspace DAG. It exits 0 when current, 1 for
+differences, local errors, or invalid usage, and 2 when it cannot determine
+the remote state.
+
+To install the DAGs from the local clone's `origin/main` by hand while the
+scheduled sync is idle, run:
+
+```sh
+git -C /repos/workflows.git fetch origin main
+/workflows/main/bin/workspace-standard sync origin/main
+```
+
+Sync also accepts a commit ID already in `/repos/workflows.git`. It reports
+clashes by filename stem or declared DAG name and exits 1 until the
+workspace resolves the clash.
+
+`tests/workspace-standard/validate.sh` checks the source DAGs with Dagu and
+exercises each validation rule against scratch fixtures.
+`tests/workspace-standard/sync-status.py` exercises the commands with scratch
+Git repositories and workspace DAGs.
+
 ## Workspace updates
 
 Every workspace keeps itself current with its shared repositories. Its Trowel

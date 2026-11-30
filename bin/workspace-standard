@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Install and inspect standard Dagu workflows from the workflows repository."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+COPY_HEADER = b"# Copied from workflows main. Local edits are overwritten.\n"
+STANDARD_FILE = re.compile(r"standard-.+\.yml")
+TEMP_PREFIX = ".workspace-standard-"
+NETWORK_TIMEOUT = 60
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+
+def log(message):
+    print(f"workspace-standard: {message}", file=sys.stderr)
+
+
+def git(repo, *args, **kwargs):
+    return subprocess.run(
+        ["git", "-C", repo, *args], stdout=subprocess.PIPE, check=True, **kwargs
+    ).stdout
+
+
+def remote_git(repo, *args):
+    return git(
+        repo,
+        *args,
+        timeout=NETWORK_TIMEOUT,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+
+
+def standard_files(repo, commit):
+    if not git(repo, "ls-tree", "-z", commit, "--", "standard"):
+        return []
+
+    files = []
+    for entry in git(repo, "ls-tree", "-z", f"{commit}:standard").split(b"\0"):
+        if not entry:
+            continue
+        metadata, raw_name = entry.split(b"\t", 1)
+        mode, _, _ = metadata.split()
+        name = os.fsdecode(raw_name)
+        if STANDARD_FILE.fullmatch(name):
+            if mode not in (b"100644", b"100755"):
+                raise ValueError(f"standard/{name} must be a regular file")
+            files.append(name)
+    return files
+
+
+def workspace_dags(dags, installed, names):
+    """Find workspace DAGs with a matching file stem or declared name."""
+    if not names or not dags.exists():
+        return {}
+
+    def walk_error(error):
+        raise error
+
+    clashes = {}
+    root = dags.resolve()
+    managed = installed.resolve()
+    for folder, directories, files in os.walk(dags, onerror=walk_error):
+        folder = Path(folder)
+        directories[:] = sorted(
+            name for name in directories
+            if not name.startswith(".") and folder / name != installed
+        )
+        for filename in sorted(files):
+            path = folder / filename
+            if path.suffix.lower() not in (".yml", ".yaml") or not path.is_file():
+                continue
+
+            # Dagu skips external links and uses the target's stem for internal links.
+            source = path.resolve()
+            if not source.is_relative_to(root) or source.is_relative_to(managed):
+                continue
+            # Dagu checks for duplicate file stems even when YAML cannot be parsed.
+            if source.stem in names:
+                clashes.setdefault(source.stem, path)
+            result = subprocess.run(
+                ["yq", "-N", "-o=json", "-I=0", "select(document_index == 0) | .name", source],
+                capture_output=True,
+                check=False,
+            )
+            if result.returncode:
+                continue
+            declared = json.loads(result.stdout or b"null")
+            name = declared.strip() if isinstance(declared, str) else ""
+            if name in names:
+                clashes.setdefault(name, path)
+    return clashes
+
+
+def managed_dir(dags):
+    if dags.is_symlink():
+        raise ValueError(f"{dags} must be a directory")
+    installed = dags / "_standard"
+    if installed.is_symlink() or (installed.exists() and not installed.is_dir()):
+        raise ValueError(f"{installed} must be a directory")
+    return installed
+
+
+def regular_file(path):
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def same_content(path, content):
+    return regular_file(path) and path.read_bytes() == content
+
+
+def write_if_changed(path, content):
+    if same_content(path, content):
+        return
+
+    # The temporary name has no YAML suffix and lives on the destination filesystem.
+    fd, scratch = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(content)
+            os.fchmod(file.fileno(), 0o644)
+        os.replace(scratch, path)
+    finally:
+        Path(scratch).unlink(missing_ok=True)
+
+
+def copy_contents(repo, commit, name):
+    return COPY_HEADER + git(repo, "show", f"{commit}:standard/{name}")
+
+
+def sync(repo, dags, revision):
+    commit = git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
+    commit = commit.decode().strip()
+    names = standard_files(repo, commit)
+    installed = managed_dir(dags)
+    clashes = workspace_dags(dags, installed, {Path(name).stem for name in names})
+    installed.mkdir(exist_ok=True)
+
+    # Sync has one writer. Regular files with this prefix are interrupted writes.
+    for path in installed.glob(f"{TEMP_PREFIX}*"):
+        if regular_file(path):
+            path.unlink()
+
+    # Check that each path we will write belongs to the installed copies.
+    writes = [name for name in names if Path(name).stem not in clashes]
+    for name in [*writes, ".commit"]:
+        target = installed / name
+        if (target.exists() or target.is_symlink()) and not regular_file(target):
+            raise ValueError(f"{target} must be a regular file")
+
+    for name in writes:
+        write_if_changed(installed / name, copy_contents(repo, commit, name))
+
+    for name, path in clashes.items():
+        log(f"{name} skipped for a clash with {path}. Rename the workspace DAG to install the standard copy.")
+
+    for path in sorted(installed.iterdir()):
+        if path.name == ".commit":
+            continue
+        if STANDARD_FILE.fullmatch(path.name) and regular_file(path):
+            if path.name not in writes:
+                path.unlink()
+        else:
+            log(f"leaving unexpected entry {path} alone")
+
+    write_if_changed(installed / ".commit", f"{commit}\n".encode())
+    return 1 if clashes else 0
+
+
+def report_copies(repo, dags, installed, head, applied):
+    names = standard_files(repo, head)
+    clashes = workspace_dags(dags, installed, {Path(name).stem for name in names})
+    current = head == applied
+    for name in names:
+        path = installed / name
+        clash = clashes.get(path.stem)
+        if clash:
+            print(f"{path.stem}: skipped for a clash with {clash}")
+            current = False
+        elif not regular_file(path):
+            print(f"{path.stem}: missing")
+            current = False
+        elif not same_content(path, copy_contents(repo, head, name)):
+            print(f"{path.stem}: copied (content differs from GitHub main)")
+            current = False
+        else:
+            print(f"{path.stem}: copied")
+
+    if installed.is_dir():
+        for path in sorted(installed.iterdir()):
+            if STANDARD_FILE.fullmatch(path.name) and regular_file(path) and path.name not in names:
+                log(f"extra installed copy {path}. Run sync to remove it.")
+                current = False
+    return 0 if current else 1
+
+
+def status(repo, dags):
+    installed = managed_dir(dags)
+    marker = installed / ".commit"
+    applied = marker.read_text().strip() if regular_file(marker) else ""
+    try:
+        remote = remote_git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/main")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        print("GitHub main: unknown")
+        print(f"Installed commit: {applied or 'none'}")
+        return 2
+
+    head = remote.decode().split()[0]
+    print(f"GitHub main: {head}")
+    print(f"Installed commit: {applied or 'none'}")
+    try:
+        git(repo, "cat-file", "-e", f"{head}^{{commit}}", stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        # Inspect the exact advertised commit without fetching into the workspace's clone.
+        url = os.fsdecode(git(repo, "remote", "get-url", "origin").rstrip(b"\n"))
+        if "://" not in url and ":" not in url and not os.path.isabs(url):
+            url = os.path.abspath(repo / url)
+        with tempfile.TemporaryDirectory(prefix="workspace-standard-") as scratch:
+            git(scratch, "init", "--bare", "--quiet")
+            try:
+                remote_git(scratch, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, head)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                print("Standard DAGs: unknown")
+                return 2
+            return report_copies(scratch, dags, installed, head, applied)
+    return report_copies(repo, dags, installed, head, applied)
+
+
+def main():
+    parser = ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "WORKSPACE_STANDARD_REPO defaults to /repos/workflows.git. "
+            "WORKSPACE_STANDARD_DAGS defaults to /workflows/local/dags. "
+            "Invalid usage exits 1."
+        ),
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    sync_parser = commands.add_parser(
+        "sync",
+        help="install the standard DAGs from a locally available workflows commit",
+        description="Install standard DAGs and record the commit. Exit 1 on a clash or error.",
+        epilog="Example: workspace-standard sync origin/main",
+    )
+    sync_parser.add_argument("commit", help="commit or revision in the workflows repository")
+    commands.add_parser(
+        "status",
+        help="compare installed standard DAGs with GitHub main",
+        description="Exit 0 when current, 1 for differences, local errors or invalid usage, "
+                    "and 2 when GitHub's head or its DAGs are unknown.",
+        epilog="Example: workspace-standard status",
+    )
+    args = parser.parse_args()
+    repo = Path(os.environ.get("WORKSPACE_STANDARD_REPO", "/repos/workflows.git"))
+    dags = Path(os.environ.get("WORKSPACE_STANDARD_DAGS", "/workflows/local/dags"))
+    try:
+        if args.command == "sync":
+            return sync(repo, dags, args.commit)
+        return status(repo, dags)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        log(error)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

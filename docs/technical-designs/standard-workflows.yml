@@ -114,23 +114,23 @@ proposed-design:
     content differs, so Dagu never sees a half-written file. It removes a
     `standard-*.yml` copy whose file `main` no longer has. It writes the
     commit to `.commit` last. Every copy starts with a comment saying it is
-    copied from `main` and that edits are overwritten. It leaves any other
-    file in the folder alone and reports it. When a workspace DAG elsewhere
-    under `dags/` has a standard DAG's name, it removes its own copy of that
-    DAG if one is installed, skips it, and reports the clash. It leaves the
-    workspace's file untouched. Running it again changes nothing.
+    copied from `main` and that edits are overwritten. It cleans up temporary
+    files from interrupted writes and reports any other files it finds there.
+    When a workspace DAG elsewhere under `dags/` clashes with a standard
+    DAG, it removes its own copy of that DAG if one is installed, skips it,
+    and reports the clash. It leaves the workspace's file untouched. Running
+    it again changes nothing.
   dag-names: >-
-    Dagu 2.27 identifies a DAG by its declared `name:`, or by its file's stem
-    when it declares none, whether the file ends in `.yml` or `.yaml`. When two
-    DAGs under `dags/` share a name, Dagu loads neither. A standard DAG's file
-    stem starts with `standard-`, and it declares no other `name:`. A
-    workspace does not name its own DAGs that way, so the names do not meet
-    in practice. If one does, `sync` keeps the workspace's DAG, removes its
-    own copy and notifies on every run until the workspace renames its DAG.
-    Dagu loads neither while both files exist, so a clash that appears
-    between runs hides the workspace's DAG until the next run, at most about
-    7 minutes. A
-    clash is reported, never resolved by removing a workspace's file.
+    A standard DAG's file stem starts with `standard-`, and it declares no
+    other `name:`. A workspace DAG clashes when either its file stem or its
+    declared `name:` matches the standard DAG's stem. Dagu 2.27 rejects
+    duplicate file stems anywhere under `dags/`, including when the files
+    have different declared names or one contains malformed YAML. Both
+    `.yml` and `.yaml` files can clash. Dagu also rejects duplicate DAG names.
+    When a clash appears between runs, Dagu can hide the workspace DAG
+    until the next run, at most about 7 minutes. `sync` keeps the workspace's
+    file, removes its own copy, and notifies on every run until the workspace
+    resolves the clash.
   concurrency: >-
     The job is the only writer of `dags/_standard/`, and Dagu runs one copy
     at a time, its scheduled and enqueued runs alike. The playbook's direct
@@ -191,9 +191,10 @@ proposed-design:
     folders for these cases:
 
     - a new file, a changed file, and a removed file;
-    - a clash with a workspace DAG by stem, by declared name, and by a
-      `.yaml` file, with and without a copy already installed, where the
-      copy is removed and the workspace's file is left as it was;
+    - a clash with a workspace DAG by stem or declared name, including
+      `.yaml` files and stems that match despite a different declared name
+      or malformed YAML. With or without a copy already installed, the
+      workspace's file is left as it was and the copy is absent;
     - a stray file in `dags/_standard/`;
     - a second run, which changes nothing.
 
