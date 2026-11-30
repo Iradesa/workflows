@@ -1,0 +1,9 @@
+description: Log a timestamp to verify nightly standard workflow rollout
+
+# Use the same slot across workspace time zones.
+schedule: "CRON_TZ=UTC 40 5 * * *"
+catchup_window: ""
+
+steps:
+  - name: log-run-time
+    run: /usr/bin/date -u +%FT%TZ
