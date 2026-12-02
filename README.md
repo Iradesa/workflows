@@ -242,6 +242,10 @@ and drains queued incidents after T3 outages or rate-limit deferrals via
 - Enforces storm control: one open thread per DAG, at most one repeat digest
   every 6 hours, a 6-hour reopen cooldown after thread settlement/archival, and
   at most 5 new triage threads per workspace per hour.
+- Sends newly identified release-watch lookup failures to the open thread without
+  waiting for the repeat digest. When a later child log cannot be read, recovery
+  batches those runs for inspection after the digest interval, even if no further
+  failure occurs. The batch retains up to 64 runs and reports any overflow.
 - Falls back to a single rate-limited `ntfy` alert (at most every 6 hours) when
   T3 is unavailable, and excludes `dagu-triage-recover` (and any configured
   helpers, including child runs of excluded roots) to prevent recursion.

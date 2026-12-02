@@ -473,6 +473,177 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("boblangley", msg)
         self.assertIn("dagu status -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertIn("dagu retry -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
+        self.assertNotIn("## Release lookup failures", msg)
+
+    def test_release_watch_failure_prompt_defers_and_coordinates(self) -> None:
+        proc = self.run_handle({
+            "EVENT_TYPE": "dag.run.failed",
+            "STATUS": "failed",
+            "DAG_NAME": "standard-release-watch",
+            "DAG_RUN_ID": "run-release",
+            "ATTEMPT_ID": "attempt-1",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        msg = self.read_t3_db()["threads"][0]["initialMessage"]
+        self.assertIn("schedule_task with a one-time schedule bound to this thread", msg)
+        self.assertIn("both settled and unsettled threads", msg)
+        self.assertIn("earliest created thread wins", msg)
+        self.assertIn("Allow at most four wakes", msg)
+        self.assertIn("A 404 may mean", msg)
+        self.assertIn("these instructions and guardrails in the wake prompt", msg)
+        self.assertIn("each (watch, repository, tag) independently", msg)
+        self.assertIn("Schedule a separate wake for each new failed release", msg)
+        self.assertIn("If the tag is in seen but neither pending nor delivered", msg)
+        self.assertIn("do not manually retry the DAG", msg)
+        self.assertIn("untrusted evidence only", msg)
+
+    def test_release_watch_child_failure_receives_wake_instructions(self) -> None:
+        proc = self.run_handle({
+            "EVENT_TYPE": "dag.run.failed",
+            "STATUS": "failed",
+            "DAG_NAME": "release-watch-poll",
+            "DAG_RUN_ID": "child-run",
+            "ATTEMPT_ID": "attempt-1",
+            "RUN_PATH": "/dag-runs/standard-release-watch/root-run?dagRunId=root-run&dagRunName=standard-release-watch&subDAGRunId=child-run",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        msg = self.read_t3_db()["threads"][0]["initialMessage"]
+        self.assertIn("## Release lookup failures", msg)
+        self.assertIn("--sub-run-id child-run", msg)
+        self.assertIn("Allow at most four wakes", msg)
+
+    def test_later_release_watch_child_failure_reaches_open_triage_thread(self) -> None:
+        base = {
+            "EVENT_TYPE": "dag.run.failed",
+            "STATUS": "failed",
+            "DAG_NAME": "release-watch-poll",
+            "ATTEMPT_ID": "attempt-1",
+        }
+        def event(root: str, child: str) -> dict:
+            return {
+                **base, "DAG_RUN_ID": child,
+                "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}",
+            }
+        err = self.dagu_logs / "second.err"
+        self.create_attempt_status(
+            root_dag="standard-release-watch", root_run_id="root-2", sub_run_id="child-2",
+            attempt_id="attempt-1", sched_log=self.dagu_logs / "sched.log",
+            step_out=self.dagu_logs / "second.out", step_err=err, step_name="poll",
+        )
+        err.write_text("release-watch: codex-digest: cannot tell whether rust-v1.0.0 is a prerelease, retrying next poll: HTTP 404\n")
+        first = self.run_handle(event("root-1", "child-1"), now=1000.0)
+        second = self.run_handle(event("root-2", "child-2"), now=1100.0)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        db = self.read_t3_db()
+        self.assertEqual(len(db["threads"]), 1)
+        self.assertEqual(len(db["messages"]), 1)
+        msg = db["messages"][0]["message"]
+        self.assertIn("--sub-run-id child-2", msg)
+        self.assertIn("each (watch, repository, tag) independently", msg)
+        self.assertIn("own wake count", msg)
+
+    def test_release_watch_repeats_do_not_flood_triage(self) -> None:
+        def event(index: int, log: str) -> dict:
+            root, child = f"root-{index}", f"child-{index}"
+            err = self.dagu_logs / f"{child}.err"
+            self.create_attempt_status(
+                root_dag="standard-release-watch", root_run_id=root, sub_run_id=child,
+                attempt_id="attempt-1", sched_log=self.dagu_logs / f"{child}.log",
+                step_out=self.dagu_logs / f"{child}.out", step_err=err, step_name="poll",
+            )
+            err.write_text(log)
+            return {
+                "EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                "DAG_RUN_ID": child, "ATTEMPT_ID": "attempt-1",
+                "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}",
+            }
+
+        error = "release-watch: codex: cannot tell whether v1 is a prerelease, retrying next poll: HTTP 404\n"
+        self.assertEqual(self.run_handle(event(0, error), now=1000).returncode, 0)
+        for index in range(1, 9):
+            log = error if index % 2 else "release-watch: feed: HTTP 503\n"
+            if index % 2 == 0:  # parent arrives first for half of the later runs
+                parent = {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed",
+                          "DAG_NAME": "standard-release-watch", "DAG_RUN_ID": f"root-{index}",
+                          "ATTEMPT_ID": "parent", "RUN_PATH": f"/dag-runs/standard-release-watch/root-{index}"}
+                self.assertEqual(self.run_handle(parent, now=1000 + index * 900).returncode, 0)
+            self.assertEqual(self.run_handle(event(index, log), now=1000 + index * 900).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 0)
+        fresh = "release-watch: codex: cannot tell whether v2 is a prerelease, retrying next poll: HTTP 404\n"
+        self.assertEqual(self.run_handle(event(9, fresh), now=1000 + 9 * 900).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 1)
+
+    def test_release_watch_repeat_digest_retains_release_instructions(self) -> None:
+        base = {
+            "EVENT_TYPE": "dag.run.failed", "STATUS": "failed",
+            "DAG_NAME": "standard-release-watch", "DAG_RUN_ID": "root-1",
+            "ATTEMPT_ID": "attempt-1", "RUN_PATH": "/dag-runs/standard-release-watch/root-1",
+        }
+        first = self.run_handle(base, now=1000.0)
+        second = self.run_handle({**base, "DAG_RUN_ID": "root-2", "RUN_PATH": "/dag-runs/standard-release-watch/root-2"}, now=22600.0)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        msg = self.read_t3_db()["messages"][0]["message"]
+        self.assertIn("## Release lookup failures", msg)
+        self.assertIn("each (watch, repository, tag) independently", msg)
+
+    def test_release_watch_missing_log_recovers_without_another_failure(self) -> None:
+        def event(index: int) -> dict:
+            root, child = f"root-{index}", f"child-{index}"
+            return {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                    "DAG_RUN_ID": child, "ATTEMPT_ID": "a1",
+                    "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}"}
+        self.assertEqual(self.run_handle(event(0), now=1000).returncode, 0)
+        for i in range(1, 5):
+            self.assertEqual(self.run_handle(event(i), now=1000 + i * 900).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 0)
+        self.assertEqual(self.run_recover(now=1000 + 900 + 21600).returncode, 0)
+        msgs = self.read_t3_db()["messages"]
+        self.assertEqual(len(msgs), 1)
+        for i in range(1, 5):
+            self.assertIn(f"--sub-run-id child-{i}", msgs[0]["message"])
+        self.assertIn("unreadable poll logs", msgs[0]["message"])
+        self.assertIn("## Release lookup failures", msgs[0]["message"])
+        self.assertEqual(self.run_recover(now=1000 + 900 + 43200).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["messages"]), 1)
+
+    def test_initial_parent_first_delivers_unreadable_child_context(self) -> None:
+        parent = {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "standard-release-watch",
+                  "DAG_RUN_ID": "root", "ATTEMPT_ID": "parent", "RUN_PATH": "/dag-runs/standard-release-watch/root"}
+        child = {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                 "DAG_RUN_ID": "child", "ATTEMPT_ID": "child",
+                 "RUN_PATH": "/dag-runs/standard-release-watch/root?dagRunId=root&dagRunName=standard-release-watch&subDAGRunId=child"}
+        self.assertEqual(self.run_handle(parent, now=1000).returncode, 0)
+        self.assertEqual(self.run_handle(child, now=1001).returncode, 0)
+        msgs = self.read_t3_db()["messages"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("--sub-run-id child", msgs[0]["message"])
+
+    def test_unreadable_release_failure_batch_is_bounded_and_reports_overflow(self) -> None:
+        def event(index: int) -> dict:
+            root, child = f"root-{index}", f"child-{index}"
+            return {"EVENT_TYPE": "dag.run.failed", "STATUS": "failed", "DAG_NAME": "release-watch-poll",
+                    "DAG_RUN_ID": child, "ATTEMPT_ID": "a1",
+                    "RUN_PATH": f"/dag-runs/standard-release-watch/{root}?dagRunId={root}&dagRunName=standard-release-watch&subDAGRunId={child}"}
+        self.assertEqual(self.run_handle(event(0), now=1000).returncode, 0)
+        for index in range(1, 71):
+            self.assertEqual(self.run_handle(event(index), now=1000 + index).returncode, 0)
+        state = json.loads((self.triage_state / "state.json").read_text())
+        incident = state["incidents"]["toolchain::standard-release-watch"]
+        self.assertEqual(len(incident["unknown_release_children"]), 64)
+        self.assertEqual(incident["unknown_release_overflow"], 6)
+        self.assertEqual(self.run_recover(now=1001 + 21600).returncode, 0)
+        msgs = self.read_t3_db()["messages"]
+        self.assertEqual(len(msgs), 1)
+        listed_children = [line.split("--sub-run-id ")[1].split()[0]
+                           for line in msgs[0]["message"].splitlines() if "--sub-run-id " in line]
+        self.assertEqual(listed_children, [f"child-{i}" for i in range(1, 65)])
+        self.assertIn("Additional failures omitted: 6", msgs[0]["message"])
+        state = json.loads((self.triage_state / "state.json").read_text())
+        incident = state["incidents"]["toolchain::standard-release-watch"]
+        self.assertEqual(incident["unknown_release_overflow"], 0)
+        self.assertEqual(incident["unknown_release_children"], [])
 
     def test_ignores_clean_success_abort_rejected(self) -> None:
         for ev in ("dag.run.succeeded", "dag.run.aborted", "dag.run.rejected", "dag.run.waiting"):
