@@ -292,13 +292,38 @@ register "$tmp/r/dash" "$tmp/r/underscore"
 names="$(alone "$bin" trowel --dry-run 2>/dev/null | yq -r '.subjects[].name')"
 check "trowel: two relays for foo-bar and foo_bar" [ "$(sort -u <<<"$names" | grep -c .)" = 2 ]
 
-# A repository with a dot in its name cannot have a subject: fail, but write the rest
-origin acme/tool.js
-clone acme/tool.js "$tmp/r/dotted" main
+# Use the subject published by the homelab webhook relay for a dotted repository.
+origin acme/tool.wyrd.js
+clone acme/tool.wyrd.js "$tmp/r/dotted" main
 register "$tmp/r/dotted" "$tmp/r/dash"
-if alone "$bin" trowel >/dev/null 2>"$tmp/trowel.err"; then fail "trowel: exits 1 for a repository with a dot"; else pass "trowel: exits 1 for a repository with a dot"; fi
-check "trowel: says which repository has no subject" grep -q "acme/tool.js has a dot" "$tmp/trowel.err"
-check "trowel: still subscribes to the other repository" grep -q "subject: github.acme.foo-bar.push.none" "$snippet"
+check "trowel: writes the snippet for a dotted repository" quiet alone "$bin" trowel
+dotted_subject=github.acme.tool_dot_wyrd_dot_js.push.none
+check "trowel: subscribes to the encoded subject" grep -Fxq "    subject: $dotted_subject" "$snippet"
+check "trowel: preserves the other subscription" grep -Fxq '    subject: github.acme.foo-bar.push.none' "$snippet"
+
+# A repository with literal _dot_ shares the subject but remains separate in route.
+origin acme/tool_dot_wyrd_dot_js
+clone acme/tool_dot_wyrd_dot_js "$tmp/r/literal" main
+before="$(cat "$snippet")"
+register "$tmp/r/dotted" "$tmp/r/dash" "$tmp/r/literal"
+check "trowel: accepts repositories that encode to the same subject" quiet alone "$bin" trowel
+check "trowel: both repositories use the same durable subscription" [ "$(cat "$snippet")" = "$before" ]
+literal_before="$(head_of "$tmp/r/literal")"
+advance acme/tool.wyrd.js main
+advance acme/tool_dot_wyrd_dot_js main
+check "route: a dotted repository push succeeds" alone route acme/tool.wyrd.js refs/heads/main
+check "route: updates the dotted checkout" [ "$(head_of "$tmp/r/dotted")" = "$(tip_of acme/tool.wyrd.js main)" ]
+check "route: leaves the checkout with literal _dot_ alone" [ "$(head_of "$tmp/r/literal")" = "$literal_before" ]
+
+# Encoding can grow the subject without exceeding JetStream's durable name limit.
+long_repo="$(printf 'a.%.0s' {1..49})ab"
+origin "acme/$long_repo"
+clone "acme/$long_repo" "$tmp/r/long" main
+register "$tmp/r/long"
+check "trowel: writes the snippet for a long dotted repository" quiet alone "$bin" trowel
+relay_name="$(yq -r '.subjects[0].name' "$snippet")"
+durable_name="relay-$relay_name-dagu"
+check "trowel: the durable name fits JetStream's limit" [ "${#durable_name}" -le 256 ]
 
 # --- the DAG, run for real with workspace-checkouts stubbed to record its calls
 home="$tmp/dagu"

@@ -106,12 +106,14 @@ checkout itself, so the registry cannot disagree with Git.
   because a plain merge overwrites ignored files even on a fast-forward, and
   with `merge.autostash` set it would stash a local change, move the branch,
   and leave the change in conflict.
-- `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml`: one subject,
-  `github.<owner>.<repo>.push.none`, per repository a checkout tracks, so a
-  push to an unregistered repository starts no run. It validates the whole
-  Trowel configuration first and keeps the live snippet if that fails, or if
-  the registry cannot be read or is not a list of strings under `checkouts`. A repository with a dot in its name cannot be
-  matched by a NATS subject, so it gets none and the run fails, naming it.
+- `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml` with one
+  subscription per push subject, `github.<owner>.<repo>.push.none`, for the
+  registered checkouts. The homelab webhook relay replaces dots in owner and
+  repository names with `_dot_` in the subject. If two names encode to the
+  same subject, they share a subscription and `route` uses the original name
+  from the push payload to select the checkout. The script validates the
+  whole Trowel configuration and keeps the live snippet if that fails or if
+  the registry cannot be read or is not a list of strings under `checkouts`.
 
 Each run does both, so a change to the registry takes effect at the next push to
 a registered repository. To apply one at once, or to set up a new workspace,

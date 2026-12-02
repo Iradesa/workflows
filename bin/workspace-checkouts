@@ -20,10 +20,10 @@
 # would overwrite an ignored file is left alone and reported, and route exits 1 after
 # trying the others. A registered folder must be a checkout's root, not a folder in it.
 #
-# trowel writes one subject per registered repository, github.<owner>.<repo>.push.none,
-# to the conf.d directory beside Trowel's configuration, after validating the result.
-# A registry that cannot be read keeps the live snippet and fails. A repository with a
-# dot in its name cannot have a subject: trowel says so and exits 1 after writing the rest.
+# trowel writes push subscriptions to the conf.d directory beside Trowel's
+# configuration, after validating the result. Dots in owner and repository names
+# become _dot_, as in the homelab GitHub webhook transform. A registry that
+# cannot be read keeps the live snippet and fails.
 #
 # Environment (defaults in brackets; the tests point them at fixtures):
 #   WORKSPACE_CHECKOUTS           the registry [/workflows/local/checkouts.yml]
@@ -191,18 +191,20 @@ snippet_text() {
 # from the checkouts registered in /workflows/local/checkouts.yml. Do not edit: each run
 # of workspace-update-checkouts rewrites it.
 #
-# One subject per repository a registered checkout tracks. The DAG matches the push's
-# repository and ref against the checkouts. Settings follow the workspace-update relays
-# in config.yml.
+# One subject per encoded repository a registered checkout tracks. The DAG matches
+# the original repository and ref from the push payload against the checkouts.
+# Settings follow the workspace-update relays in config.yml.
 subjects:
 EOF
     while IFS= read -r repo; do
         owner="${repo%/*}" name="${repo#*/}"
-        # Readable, plus a hash of the full name: foo-bar and foo_bar read the same
+        # Keep the readable part within the unencoded GitHub name limit
+        # (39 for owner, one separator, 100 for repo) so _dot_ expansion
+        # cannot make the JetStream durable name too long. Hash the full name.
         safe=$(echo "$owner-$name" | tr -c 'a-z0-9-\n' '-')
         hash=$(printf '%s' "$repo" | sha256sum | cut -c1-8)
         cat <<EOF
-  - name: $slug-checkouts-$safe-$hash
+  - name: $slug-checkouts-${safe:0:140}-$hash
     subject: github.$owner.$name.push.none
     transform:
       payload: '{"REPO": payload.repository.full_name, "REF": payload.ref, "SHA": payload.after}'
@@ -225,34 +227,26 @@ EOF
 }
 
 cmd_trowel() {
-    local dry="$1" confd target all repos r slug text f unsubscribable=0
+    local dry="$1" confd target all repos slug text f
     # Global, for the EXIT trap
     confd="$(dirname "$TROWEL_CONFIG")/conf.d"
     target="$confd/$SNIPPET"
     all=$(cmd_list) || { log "registry unreadable; live snippet kept"; return 1; }
-    # A dot separates NATS subject tokens, so the relay cannot publish a repository
-    # whose name holds one under a subject of its own: say so, and fail the run
-    repos=""
-    while IFS= read -r r; do
-        [ -n "$r" ] || continue
-        if [[ "$r" == *.* ]]; then
-            log "$r has a dot in its name, which a Trowel subject cannot match; its checkouts are not updated"
-            unsubscribable=1
-        else
-            repos+="$r"$'\n'
-        fi
-    done < <(cut -f2 <<<"$all" | sort -u)
-    repos="${repos%$'\n'}"
+    # Match the homelab GitHub webhook transform's subject tokens. A name with a dot
+    # and one with literal _dot_ can share a subject. Subscribe once and let route
+    # distinguish them using the original repository name from the payload.
+    repos=$(cut -f2 <<<"$all")
+    repos=$(sort -u <<<"${repos//./_dot_}")
     if [ -z "$repos" ]; then
         if [ -e "$target" ]; then
             if [ "$dry" = 1 ]; then echo "would remove $target"; else rm -f "$target"; echo "removed $target: no checkouts"; fi
         fi
-        return "$unsubscribable"
+        return 0
     fi
     slug=$(workspace_slug)
     text=$(snippet_text "$slug" <<<"$repos")
     if [ -f "$target" ] && [ "$(cat "$target")" = "$text" ]; then
-        return "$unsubscribable"
+        return 0
     fi
     # Validate the whole configuration as it would be, since one bad snippet stops every relay
     tmp=$(mktemp -d /tmp/workspace-checkouts.XXXXXXXX)
@@ -271,14 +265,13 @@ cmd_trowel() {
     fi
     if [ "$dry" = 1 ]; then
         printf '%s\n' "$text"
-        return "$unsubscribable"
+        return 0
     fi
     f=$(mktemp "$confd/.workspace-checkouts.XXXXXXXX")
     printf '%s\n' "$text" >"$f"
     chmod 0644 "$f"
     mv "$f" "$target"
     echo "wrote $target for $(echo "$repos" | paste -sd, - | sed 's/,/, /g')"
-    return "$unsubscribable"
 }
 
 case "${1:-}" in
