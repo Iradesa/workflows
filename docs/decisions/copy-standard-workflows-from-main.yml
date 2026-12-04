@@ -6,52 +6,20 @@ relationships:
   assumes:
     - load-standard-workflows-from-main
 description: >-
-  A workflow every workspace runs has to reach each workspace's Dagu, at
-  setup and after every change, within 15 minutes of a merge to `main`. It
-  must not overwrite a workspace's own work. Dagu schedules only DAGs under
-  `dags_dir`, which is the workspace's own branch (`/workflows/local/dags`).
-  Something in that folder has to stand for each standard workflow.
+  A workflow every workspace runs has to reach each workspace's Dagu, at setup and after every change, within 15 minutes of a merge to `main`. It must not overwrite a workspace's own work. Dagu schedules only DAGs under `dags_dir`, which is the workspace's own branch (`/workflows/local/dags`). Something in that folder has to stand for each standard workflow.
 considered-options:
   1: >-
-    A toha template in `main` renders the standard DAGs into the workspace's
-    branch. After each update of `main`, automation runs `toha apply --update`
-    and commits and pushes the result. A conflict or a new question starts a T3
-    thread instead. It needs every workspace re-applied from a Git address, an
-    updater that runs toha in a throwaway worktree because toha reports a
-    conflict as success, and a thread for every conflict or question.
+    A toha template in `main` renders the standard DAGs into the workspace's branch. After each update of `main`, automation runs `toha apply --update` and commits and pushes the result. A conflict or a new question starts a T3 thread instead. It needs every workspace re-applied from a Git address, an updater that runs toha in a throwaway worktree because toha reports a conflict as success, and a thread for every conflict or question.
   2: >-
-    Standard DAGs live in `main`'s `standard/`. Each workspace's
-    `dags/_standard/`, ignored by Git, holds one file link per standard DAG
-    into the `/workflows/main` checkout. An edit takes effect when that
-    checkout is fast-forwarded. It needs `dag_discovery.symlinks` on. The
-    links follow a checkout that other updaters fast-forward, and the design
-    review reproduced two of them leaving it dirty and stuck, with every
-    link following it.
+    Standard DAGs live in `main`'s `standard/`. Each workspace's `dags/_standard/`, ignored by Git, holds one file link per standard DAG into the `/workflows/main` checkout. An edit takes effect when that checkout is fast-forwarded. It needs `dag_discovery.symlinks` on. The links follow a checkout that other updaters fast-forward, and the design review reproduced two of them leaving it dirty and stuck, with every link following it.
   3: >-
-    As option 2, but one job copies the files from `main`, read from the
-    repository rather than a checkout, into `dags/_standard/`. The job runs
-    on every push to `main`, every 5 minutes and at setup. It is the only
-    writer of the folder and its only Git write is a fetch. It needs no Dagu
-    setting. A hand edit to a copy is overwritten, and each copy says so.
+    As option 2, but one job copies the files from `main`, read from the repository rather than a checkout, into `dags/_standard/`. The job runs on every push to `main`, every 5 minutes and at setup. It is the only writer of the folder and its only Git write is a fetch. It needs no Dagu setting. A hand edit to a copy is overwritten, and each copy says so.
   4: >-
-    As option 3, but the job copies into a folder of its own, and
-    `dags/_standard/` holds links to it. It switches every file at once,
-    which nothing needs, at the cost of option 2's Dagu setting and a
-    folder to clean up.
+    As option 3, but the job copies into a folder of its own, and `dags/_standard/` holds links to it. It switches every file at once, which nothing needs, at the cost of option 2's Dagu setting and a folder to clean up.
 decision-outcome:
   chosen-option: 3
   justification: >-
-    It is the simplest design that meets the window. Once the job copies the
-    files anyway, a link adds nothing but a Dagu setting. One job that is the
-    only writer, and never merges a checkout, cannot collide with the other
-    updaters or with itself. Starting it on a push makes a change take
-    effect in seconds, and the 5-minute schedule covers a push that never
-    arrives. The operator chose it over links after the design review. The
-    earlier objections to copies, that every edit needs a step and that a
-    hand edit is silently replaced, no longer hold: the job runs on every
-    push, and the folder is the job's. `standard/` sits apart from
-    `sub-dags/`, so `main` shows which files are complete workflows. The
-    folder names match, `standard/` and `dags/_standard/`.
+    It is the simplest design that meets the window. Once the job copies the files anyway, a link adds nothing but a Dagu setting. One job that is the only writer, and never merges a checkout, cannot collide with the other updaters or with itself. Starting it on a push makes a change take effect in seconds, and the 5-minute schedule covers a push that never arrives. The operator chose it over links after the design review. The earlier objections to copies, that every edit needs a step and that a hand edit is silently replaced, no longer hold: the job runs on every push, and the folder is the job's. `standard/` sits apart from `sub-dags/`, so `main` shows which files are complete workflows. The folder names match, `standard/` and `dags/_standard/`.
 expected-outcomes:
   positive:
     - A merged change reaches every workspace within seconds of the push, or within about 7 minutes without it: up to 5 for the next tick and up to 2 for the run.

@@ -7,16 +7,16 @@ description: Tell the thread for a watched upstream item what changed
 shell: bash
 
 params:
-  - URL: ""        # the issue or pull request
-  - REPO: ""       # owner/name
+  - URL: ""  # the issue or pull request
+  - REPO: ""  # owner/name
   - NUMBER: ""
-  - KIND: ""       # issue or pull
-  - ROLE: ""       # author (we opened it) or commenter (we only commented)
-  - OPERATOR: ""   # the GitHub login that posted for us
-  - PROJECT: ""    # where the thread opens
+  - KIND: ""  # issue or pull
+  - ROLE: ""  # author (we opened it) or commenter (we only commented)
+  - OPERATOR: ""  # the GitHub login that posted for us
+  - PROJECT: ""  # where the thread opens
   - THREAD_ID: ""  # optional destination thread
-  - PROMPT_B64: "" # optional handling instructions, passed as literal text
-  - CHANGES: ""    # one line per change: kind, actor and link; no GitHub text
+  - PROMPT_B64: ""  # optional handling instructions, passed as literal text
+  - CHANGES: ""  # one line per change: kind, actor and link; no GitHub text
   - COUNT: ""
 
 timeout_sec: 3900

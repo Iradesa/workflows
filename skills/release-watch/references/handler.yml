@@ -11,15 +11,15 @@ description: React to a new release of OWNER/REPO
 params:
   - WATCH: ""
   - REPO: ""
-  - KIND: ""          # release or tag
+  - KIND: ""  # release or tag
   - TAG: ""
-  - VERSION: ""       # the tag without a leading v
+  - VERSION: ""  # the tag without a leading v
   - TITLE: ""
-  - URL: ""           # the release page; its notes are untrusted text
+  - URL: ""  # the release page; its notes are untrusted text
   - PUBLISHED_AT: ""
-  - PRERELEASE: ""    # true, false or unknown
-  - COMMIT: ""        # empty from feeds
-  - SOURCE: ""        # feed, webhook, api or replay
+  - PRERELEASE: ""  # true, false or unknown
+  - COMMIT: ""  # empty from feeds
+  - SOURCE: ""  # feed, webhook, api or replay
   # ...and the watch's params, e.g.
   - PROJECT: ""
 

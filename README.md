@@ -10,10 +10,7 @@ This is the `main` branch of the `workflows` repo. It contains:
 
 ## Standard workflows
 
-Complete workflows for every workspace live in [`standard/`](standard/).
-[`bin/workspace-standard`](bin/workspace-standard) installs copies under
-`/workflows/local/dags/_standard/` and records the source commit in `.commit`.
-Edit the source workflow in `main` to change a copy.
+Complete workflows for every workspace live in [`standard/`](standard/). [`bin/workspace-standard`](bin/workspace-standard) installs copies under `/workflows/local/dags/_standard/` and records the source commit in `.commit`. Edit the source workflow in `main` to change a copy.
 
 To check the copies against GitHub's `main`, run:
 
@@ -21,38 +18,23 @@ To check the copies against GitHub's `main`, run:
 /workflows/main/bin/workspace-standard status
 ```
 
-Status prints both commit IDs and whether each DAG is copied, missing, or
-skipped for a clash with a workspace DAG. It exits 0 when current, 1 for
-differences, local errors, or invalid usage, and 2 when it cannot determine
-the remote state.
+Status prints both commit IDs and whether each DAG is copied, missing, or skipped for a clash with a workspace DAG. It exits 0 when current, 1 for differences, local errors, or invalid usage, and 2 when it cannot determine the remote state.
 
-To install the DAGs by hand while the scheduled run is idle, enqueue the
-workspace's job by its full path (Dagu 2.27 does not find DAGs in subfolders
-by name):
+To install the DAGs by hand while the scheduled run is idle, enqueue the workspace's job by its full path (Dagu 2.27 does not find DAGs in subfolders by name):
 
 ```sh
 dagu enqueue --config /etc/dagu/config.yml /workflows/local/dags/_managed/workspace-standard.yml
 ```
 
-The job fetches `main` into its own ref, `refs/workspace-standard/main`, and
-leaves `origin/main` to the legacy `workspace-update-workflows` fetch. See
-[`the-job`](docs/technical-designs/standard-workflows.yml) in the design. Do
-not fetch or sync `origin/main` by hand.
+The job fetches `main` into its own ref, `refs/workspace-standard/main`, and leaves `origin/main` to the legacy `workspace-update-workflows` fetch. See [`the-job`](docs/technical-designs/standard-workflows.yml) in the design. Do not fetch or sync `origin/main` by hand.
 
-`workspace-standard sync` also accepts a commit ID already in `/repos/workflows.git`. It reports
-clashes by filename stem or declared DAG name and exits 1 until the
-workspace resolves the clash.
+`workspace-standard sync` also accepts a commit ID already in `/repos/workflows.git`. It reports clashes by filename stem or declared DAG name and exits 1 until the workspace resolves the clash.
 
-`tests/workspace-standard/validate.sh` checks the source DAGs with Dagu and
-exercises each validation rule against scratch fixtures.
-`tests/workspace-standard/sync-status.py` exercises the commands with scratch
-Git repositories and workspace DAGs.
+`tests/workspace-standard/validate.sh` checks the source DAGs with Dagu and exercises each validation rule against scratch fixtures. `tests/workspace-standard/sync-status.py` exercises the commands with scratch Git repositories and workspace DAGs.
 
 ## Workspace updates
 
-Every workspace keeps itself current with its shared repositories. Its Trowel
-(configured by workspace-ansible's `templates/etc/trowel/config.yml.j2`) takes
-each push GitHub reports for them and enqueues a DAG in `sub-dags/`:
+Every workspace keeps itself current with its shared repositories. Its Trowel (configured by workspace-ansible's `templates/etc/trowel/config.yml.j2`) takes each push GitHub reports for them and enqueues a DAG in `sub-dags/`:
 
 | Push to | DAG | Runs |
 | --- | --- | --- |
@@ -60,14 +42,9 @@ each push GitHub reports for them and enqueues a DAG in `sub-dags/`:
 | `workspace-dotfiles`, `skills` | `workspace-update-dotfiles` | `chezmoi update --init`: pulls the dotfiles and applies them; every apply fast-forwards the skills clone |
 | `workflows` | `workspace-update-workflows` | fast-forwards `/workflows/main` (`git merge --ff-only --no-overwrite-ignore --no-autostash`) |
 
-Trowel passes the push's `REF` and `SHA` as params. Pushes carry no branch in
-their NATS subject, so each DAG's step skips any `REF` but `refs/heads/main`:
-the run succeeds with the step skipped. The DAGs share the `workspace-update`
-queue, so they never run at once.
+Trowel passes the push's `REF` and `SHA` as params. Pushes carry no branch in their NATS subject, so each DAG's step skips any `REF` but `refs/heads/main`: the run succeeds with the step skipped. The DAGs share the `workspace-update` queue, so they never run at once.
 
-`workspace-update-dotfiles` and `workspace-update-workflows` fail rather than
-update when their checkout is not a clean `main`, so local work is never
-rebased or merged.
+`workspace-update-dotfiles` and `workspace-update-workflows` fail rather than update when their checkout is not a clean `main`, so local work is never rebased or merged.
 
 Run one by hand from the Dagu UI, or:
 
@@ -75,121 +52,45 @@ Run one by hand from the Dagu UI, or:
 dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-update-dotfiles.yml
 ```
 
-Test: `tests/workspace-update/preconditions.sh` dry-runs the DAGs and checks
-which refs run the step. `tests/workspace-update/pull-main.sh` runs
-`workspace-update-workflows`' script in a temporary clone and checks that it
-never overwrites an ignored file, passes over a hidden untracked one, or
-autostashes a change made while it fetches.
+Test: `tests/workspace-update/preconditions.sh` dry-runs the DAGs and checks which refs run the step. `tests/workspace-update/pull-main.sh` runs `workspace-update-workflows`' script in a temporary clone and checks that it never overwrites an ignored file, passes over a hidden untracked one, or autostashes a change made while it fetches.
 
 ## Checkout updates
 
-`sub-dags/workspace-update-checkouts.yml` fast-forwards the workspace's own Git
-checkouts when the branch they track is pushed, so an agent working in one sees
-merged changes without pulling first. `/workflows/main` and `/workflows/local`
-(the workspace's `workspace/<name>` branch) are always included;
-`/workflows/local/checkouts.yml` adds more by path or glob, such as
-`/workspace/*/*/main`. Each checkout's repository and branch are read from the
-checkout itself, so the registry cannot disagree with Git.
+`sub-dags/workspace-update-checkouts.yml` fast-forwards the workspace's own Git checkouts when the branch they track is pushed, so an agent working in one sees merged changes without pulling first. `/workflows/main` and `/workflows/local` (the workspace's `workspace/<name>` branch) are always included; `/workflows/local/checkouts.yml` adds more by path or glob, such as `/workspace/*/*/main`. Each checkout's repository and branch are read from the checkout itself, so the registry cannot disagree with Git.
 
 `bin/workspace-checkouts` does the work:
 
-- `route` fast-forwards each checkout whose tracked repository and branch
-  match the push's `REPO` and `REF`. A checkout that is on another branch is
-  not matched. A registered folder must be a checkout's root. A checkout is
-  left alone and reported, and the run fails after trying the others, when it
-  has uncommitted or untracked changes (whatever `status.showUntrackedFiles`
-  says), has diverged, changed branch while fetching, or would have an ignored
-  file overwritten by the update. Work that appears while the update runs is
-  protected by Git itself: a fast-forward refuses to overwrite a local change
-  or untracked file. It fetches and runs
-  `git merge --ff-only --no-overwrite-ignore --no-autostash`, not `git pull`,
-  because a plain merge overwrites ignored files even on a fast-forward, and
-  with `merge.autostash` set it would stash a local change, move the branch,
-  and leave the change in conflict.
-- `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml` with one
-  subscription per push subject, `github.<owner>.<repo>.push.none`, for the
-  registered checkouts. The homelab webhook relay replaces dots in owner and
-  repository names with `_dot_` in the subject. If two names encode to the
-  same subject, they share a subscription and `route` uses the original name
-  from the push payload to select the checkout. The script validates the
-  whole Trowel configuration and keeps the live snippet if that fails or if
-  the registry cannot be read or is not a list of strings under `checkouts`.
+- `route` fast-forwards each checkout whose tracked repository and branch match the push's `REPO` and `REF`. A checkout that is on another branch is not matched. A registered folder must be a checkout's root. A checkout is left alone and reported, and the run fails after trying the others, when it has uncommitted or untracked changes (whatever `status.showUntrackedFiles` says), has diverged, changed branch while fetching, or would have an ignored file overwritten by the update. Work that appears while the update runs is protected by Git itself: a fast-forward refuses to overwrite a local change or untracked file. It fetches and runs `git merge --ff-only --no-overwrite-ignore --no-autostash`, not `git pull`, because a plain merge overwrites ignored files even on a fast-forward, and with `merge.autostash` set it would stash a local change, move the branch, and leave the change in conflict.
+- `trowel` writes `/etc/trowel/conf.d/50-workspace-checkouts.yml` with one subscription per push subject, `github.<owner>.<repo>.push.none`, for the registered checkouts. The homelab webhook relay replaces dots in owner and repository names with `_dot_` in the subject. If two names encode to the same subject, they share a subscription and `route` uses the original name from the push payload to select the checkout. The script validates the whole Trowel configuration and keeps the live snippet if that fails or if the registry cannot be read or is not a list of strings under `checkouts`.
 
-Each run does both, so a change to the registry takes effect at the next push to
-a registered repository. To apply one at once, or to set up a new workspace,
-enqueue the DAG with no params:
+Each run does both, so a change to the registry takes effect at the next push to a registered repository. To apply one at once, or to set up a new workspace, enqueue the DAG with no params:
 
 ```sh
 dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-update-checkouts.yml
 ```
 
-Test: `tests/workspace-update-checkouts/route.sh` runs `workspace-checkouts`
-against local bare repositories, and the DAG with the script stubbed.
+Test: `tests/workspace-update-checkouts/route.sh` runs `workspace-checkouts` against local bare repositories, and the DAG with the script stubbed.
 
 ## Fork sync
 
-A workspace may run on forks of the workspace repositories (`upstream_org` set
-in `/etc/workspace/config.yml`). Its Trowel then also takes each push to an
-upstream repository and enqueues `sub-dags/fork-sync.yml` with `UPSTREAM` and
-`FORK` (`owner/repo`), `REF` and `SHA`. The step skips any `REF` but
-`refs/heads/main`, as the workspace-update DAGs do, and runs `fork-sync-run`:
+A workspace may run on forks of the workspace repositories (`upstream_org` set in `/etc/workspace/config.yml`). Its Trowel then also takes each push to an upstream repository and enqueues `sub-dags/fork-sync.yml` with `UPSTREAM` and `FORK` (`owner/repo`), `REF` and `SHA`. The step skips any `REF` but `refs/heads/main`, as the workspace-update DAGs do, and runs `fork-sync-run`:
 
-1. **Compare** upstream's `main` with the fork's through the GitHub API. When
-   the fork is not behind, the run succeeds with nothing to do.
-2. **No commits of its own:** `POST repos/{FORK}/merge-upstream` with
-   `branch=main` fast-forwards the fork on the server: no clone, no force-push.
-3. **Commits of its own:** `fork-sync-rebase` fetches both into a cached clone,
-   rebases the fork's commits onto upstream's `main` and, once that succeeds,
-   pushes a backup tag
-   `fork-sync/backup-<UTC timestamp>` of the fork's old head, then pushes with
-   `--force-with-lease=main:<old head>`.
-4. **Conflict:** the rebase is aborted and nothing is pushed. `fork-sync-alert`
-   opens an issue on the fork labelled `fork-sync`, titled
-   `fork-sync: main conflicts with <UPSTREAM>`, or comments on the open one. It
-   gives the upstream SHA, the fork commits being replayed and the conflicting
-   files. It notifies `https://ntfy.sh/$NTFY_TOPIC` with a link to the issue,
-   and the run fails. Each alert records the upstream and fork SHAs in the
-   issue; while they match the current ones, later runs fail without alerting
-   again. The next sync that succeeds closes the issue (`fork-sync-resolve`).
+1. **Compare** upstream's `main` with the fork's through the GitHub API. When the fork is not behind, the run succeeds with nothing to do.
+2. **No commits of its own:** `POST repos/{FORK}/merge-upstream` with `branch=main` fast-forwards the fork on the server: no clone, no force-push.
+3. **Commits of its own:** `fork-sync-rebase` fetches both into a cached clone, rebases the fork's commits onto upstream's `main` and, once that succeeds, pushes a backup tag `fork-sync/backup-<UTC timestamp>` of the fork's old head, then pushes with `--force-with-lease=main:<old head>`.
+4. **Conflict:** the rebase is aborted and nothing is pushed. `fork-sync-alert` opens an issue on the fork labelled `fork-sync`, titled `fork-sync: main conflicts with <UPSTREAM>`, or comments on the open one. It gives the upstream SHA, the fork commits being replayed and the conflicting files. It notifies `https://ntfy.sh/$NTFY_TOPIC` with a link to the issue, and the run fails. Each alert records the upstream and fork SHAs in the issue; while they match the current ones, later runs fail without alerting again. The next sync that succeeds closes the issue (`fork-sync-resolve`).
 
-The fork's push then triggers the fork's own `workspace-update-*` DAG, which
-applies it like any other push.
+The fork's push then triggers the fork's own `workspace-update-*` DAG, which applies it like any other push.
 
-**Rebase, not merge.** The fork carries a small patch stack on top of upstream.
-Rebasing keeps that stack linear and on top, where it is easy to read
-(`git log upstream/main..main`) and easy to send upstream as pull requests; a
-patch upstream takes drops out of the stack on its own. Merging would bury the
-fork's commits under a merge per upstream push. The cost is a force-push, which
-two things make recoverable: the backup tag holds every head a sync replaced,
-and the lease means a sync only replaces the head it rebased. A lease failure
-means someone pushed to the fork meanwhile: the run fails with exit status 3,
-overwrites nothing, and a rerun or the next upstream push retries.
+**Rebase, not merge.** The fork carries a small patch stack on top of upstream. Rebasing keeps that stack linear and on top, where it is easy to read (`git log upstream/main..main`) and easy to send upstream as pull requests; a patch upstream takes drops out of the stack on its own. Merging would bury the fork's commits under a merge per upstream push. The cost is a force-push, which two things make recoverable: the backup tag holds every head a sync replaced, and the lease means a sync only replaces the head it rebased. A lease failure means someone pushed to the fork meanwhile: the run fails with exit status 3, overwrites nothing, and a rerun or the next upstream push retries.
 
-The rebase linearises the fork's own non-merge commits, so merge commits in the
-fork's history, such as those from GitHub's "Sync fork" button, are dropped.
-That is intended. To restore a replaced head, fetch its tag and push it back:
-`git fetch origin tag fork-sync/backup-<timestamp>`, then
-`git push --force-with-lease=main origin fork-sync/backup-<timestamp>:refs/heads/main`.
+The rebase linearises the fork's own non-merge commits, so merge commits in the fork's history, such as those from GitHub's "Sync fork" button, are dropped. That is intended. To restore a replaced head, fetch its tag and push it back: `git fetch origin tag fork-sync/backup-<timestamp>`, then `git push --force-with-lease=main origin fork-sync/backup-<timestamp>:refs/heads/main`.
 
-**Cache.** The clone is a bare repository at `/repos/fork-sync/<owner>/<repo>.git`,
-beside the workspace's other bare clones in `/repos`, which is bind-mounted from
-the workspace folder and survives restarts. Each run checks out a throwaway
-worktree from it and removes it on exit. Delete the cache freely: the next
-rebase clones it again. `fork-sync-rebase` also takes `<repo>.git.lock` with
-`flock`.
+**Cache.** The clone is a bare repository at `/repos/fork-sync/<owner>/<repo>.git`, beside the workspace's other bare clones in `/repos`, which is bind-mounted from the workspace folder and survives restarts. Each run checks out a throwaway worktree from it and removes it on exit. Delete the cache freely: the next rebase clones it again. `fork-sync-rebase` also takes `<repo>.git.lock` with `flock`.
 
-**Queue.** The DAG has its own `fork-sync` queue, which no config defines, so
-runs execute one at a time and never overlap for a fork. It is not the
-`workspace-update` queue: the sync's push enqueues the fork's own
-`workspace-update-*` DAG, which then neither waits behind nor blocks the next
-sync.
+**Queue.** The DAG has its own `fork-sync` queue, which no config defines, so runs execute one at a time and never overlap for a fork. It is not the `workspace-update` queue: the sync's push enqueues the fork's own `workspace-update-*` DAG, which then neither waits behind nor blocks the next sync.
 
-**Permissions.** `wyrd-automation[bot]` needs contents:write on the fork, for
-merge-upstream and the pushes, and issues:write for the conflict issue. GitHub
-disables issues on a new fork: enable them in the fork's settings. Without
-them, the notification carries the conflict details, and reruns notify again.
-An upstream change under `.github/workflows/` also needs the App's workflows
-permission to push.
+**Permissions.** `wyrd-automation[bot]` needs contents:write on the fork, for merge-upstream and the pushes, and issues:write for the conflict issue. GitHub disables issues on a new fork: enable them in the fork's settings. Without them, the notification carries the conflict details, and reruns notify again. An upstream change under `.github/workflows/` also needs the App's workflows permission to push.
 
 Run one by hand from the Dagu UI, or:
 
@@ -198,79 +99,33 @@ dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/fork-sync.ym
     UPSTREAM=wyrd-company/workflows FORK=boblangley/workflows
 ```
 
-Test: `tests/fork-sync/sync.sh` dry-runs the DAG for the precondition, then runs
-`fork-sync-run` against local bare repositories standing in for upstream and the
-fork, with `gh` and `ntfy` stubbed on PATH. It covers the skip, not behind, the
-fast-forward, the rebase, dropped merge commits, a conflict, duplicate-alert
-suppression, issues disabled and a lease failure.
+Test: `tests/fork-sync/sync.sh` dry-runs the DAG for the precondition, then runs `fork-sync-run` against local bare repositories standing in for upstream and the fork, with `gh` and `ntfy` stubbed on PATH. It covers the skip, not behind, the fast-forward, the rebase, dropped merge commits, a conflict, duplicate-alert suppression, issues disabled and a lease failure.
 
 ## Shared notification & thread helpers
 
-Two shared commands live in `bin/` and are wrapped by matching sub-DAGs in
-`sub-dags/` so both normal workflows and out-of-band handlers share one
-implementation:
+Two shared commands live in `bin/` and are wrapped by matching sub-DAGs in `sub-dags/` so both normal workflows and out-of-band handlers share one implementation:
 
-- **`bin/notify-send` / `sub-dags/notify.yml`:** sends an `ntfy` alert using
-  `NTFY_TOPIC` or an on-demand OpenBao/Wyrwood read (`kv/workspace/ntfy`, field
-  `topic`) without printing the topic.
-- **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses
-  a local T3 Code thread with a fixed automation banner, model options
-  (`--option`), reuse by stored ID or exact unsettled title, post-timeout
-  reconciliation, and stripped Git operator environment variables. A lock
-  per title keeps concurrent callers from starting two threads. Prints
-  `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
-- **`bin/t3-thread-wait` / `sub-dags/t3-thread-wait.yml`:** waits for a
-  thread's run to end. Fails when it ended failed, interrupted, cancelled or
-  rolled back, when it is still idle, pending, running or waiting at the
-  timeout, or when `t3 thread show` fails three times in a row. Prints
-  `STATUS`, `CREATED_AT` and `REPLY_FILE`, a file holding its latest message,
-  so Dagu never trims or expands the reply.
+- **`bin/notify-send` / `sub-dags/notify.yml`:** sends an `ntfy` alert using `NTFY_TOPIC` or an on-demand OpenBao/Wyrwood read (`kv/workspace/ntfy`, field `topic`) without printing the topic.
+- **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses a local T3 Code thread with a fixed automation banner, model options (`--option`), reuse by stored ID or exact unsettled title, post-timeout reconciliation, and stripped Git operator environment variables. A lock per title keeps concurrent callers from starting two threads. Prints `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
+- **`bin/t3-thread-wait` / `sub-dags/t3-thread-wait.yml`:** waits for a thread's run to end. Fails when it ended failed, interrupted, cancelled or rolled back, when it is still idle, pending, running or waiting at the timeout, or when `t3 thread show` fails three times in a row. Prints `STATUS`, `CREATED_AT` and `REPLY_FILE`, a file holding its latest message, so Dagu never trims or expands the reply.
 
 ## Dagu failure triage
 
-`bin/dagu-failure-triage` handles `dag.run.failed` and
-`dag.run.partially_succeeded` events delivered by Dagu's built-in notification
-command channel (`dagu-failure-triage handle --config /etc/dagu/triage.json`),
-and drains queued incidents after T3 outages or rate-limit deferrals via
-`sub-dags/dagu-triage-recover.yml` (`dagu-failure-triage recover`).
+`bin/dagu-failure-triage` handles `dag.run.failed` and `dag.run.partially_succeeded` events delivered by Dagu's built-in notification command channel (`dagu-failure-triage handle --config /etc/dagu/triage.json`), and drains queued incidents after T3 outages or rate-limit deferrals via `sub-dags/dagu-triage-recover.yml` (`dagu-failure-triage recover`).
 
-- Deduplicates events under an exclusive file lock (`triage.lock`) with atomic
-  state writes, coalesces parent/child failures for the same root run, resolves
-  durable log paths from persisted Dagu status (never `EXECUTION_LOG`) inside
-  configured log roots, and never includes raw output, params, or secrets in
-  prompts or alerts.
-- Enforces storm control: one open thread per DAG, at most one repeat digest
-  every 6 hours, a 6-hour reopen cooldown after thread settlement/archival, and
-  at most 5 new triage threads per workspace per hour.
-- Sends newly identified release-watch lookup failures to the open thread without
-  waiting for the repeat digest. When a later child log cannot be read, recovery
-  batches those runs for inspection after the digest interval, even if no further
-  failure occurs. The batch retains up to 64 runs and reports any overflow.
-- Falls back to a single rate-limited `ntfy` alert (at most every 6 hours) when
-  T3 is unavailable, and excludes `dagu-triage-recover` (and any configured
-  helpers, including child runs of excluded roots) to prevent recursion.
+- Deduplicates events under an exclusive file lock (`triage.lock`) with atomic state writes, coalesces parent/child failures for the same root run, resolves durable log paths from persisted Dagu status (never `EXECUTION_LOG`) inside configured log roots, and never includes raw output, params, or secrets in prompts or alerts.
+- Enforces storm control: one open thread per DAG, at most one repeat digest every 6 hours, a 6-hour reopen cooldown after thread settlement/archival, and at most 5 new triage threads per workspace per hour.
+- Sends newly identified release-watch lookup failures to the open thread without waiting for the repeat digest. When a later child log cannot be read, recovery batches those runs for inspection after the digest interval, even if no further failure occurs. The batch retains up to 64 runs and reports any overflow.
+- Falls back to a single rate-limited `ntfy` alert (at most every 6 hours) when T3 is unavailable, and excludes `dagu-triage-recover` (and any configured helpers, including child runs of excluded roots) to prevent recursion.
 
 Tests:
 
-- `tests/dagu-failure-triage/test.py` exercises `notify-send`,
-  `t3-thread-start`, and `dagu-failure-triage` across deduplication,
-  concurrency, storm control, outages, recursion, prompt-injection hygiene, and
-  Git operator stripping.
-- `tests/dagu-failure-triage/live-dagu.sh` runs an isolated Dagu 2.27 instance
-  to verify command-channel delivery for failures, partial successes,
-  child-only failures under passing parents, per-DAG overrides, custom
-  `handler_on` hooks, and monitor restart catch-up.
+- `tests/dagu-failure-triage/test.py` exercises `notify-send`, `t3-thread-start`, and `dagu-failure-triage` across deduplication, concurrency, storm control, outages, recursion, prompt-injection hygiene, and Git operator stripping.
+- `tests/dagu-failure-triage/live-dagu.sh` runs an isolated Dagu 2.27 instance to verify command-channel delivery for failures, partial successes, child-only failures under passing parents, per-DAG overrides, custom `handler_on` hooks, and monitor restart catch-up.
 
 ## Release watch
 
-A workspace reacts to GitHub releases and tags of any repository it lists in
-`/workflows/local/release-watches.yml`.
-[`standard-release-watch`](standard/standard-release-watch.yml) runs
-`release-watch-poll` every 15 minutes when that file exists. Webhooks for
-`wyrd-company` repositories arrive through a Trowel snippet that the poll writes
-and route through `release-watch-route`.
-Either way the watch's handler DAG starts once per tag: its run ID is fixed per
-watch, repository and tag, and Dagu refuses an ID it already has.
+A workspace reacts to GitHub releases and tags of any repository it lists in `/workflows/local/release-watches.yml`. [`standard-release-watch`](standard/standard-release-watch.yml) runs `release-watch-poll` every 15 minutes when that file exists. Webhooks for `wyrd-company` repositories arrive through a Trowel snippet that the poll writes and route through `release-watch-route`. Either way the watch's handler DAG starts once per tag: its run ID is fixed per watch, repository and tag, and Dagu refuses an ID it already has.
 
 Handlers are built from shared steps, each usable from any DAG:
 
@@ -280,57 +135,24 @@ Handlers are built from shared steps, each usable from any DAG:
 | `artifact-wait` | Waits for an image, npm version or release asset to exist |
 | `t3-thread-start`, `t3-thread-wait`, `notify` | The shared helpers above |
 
-[skills/release-watch](skills/release-watch/SKILL.md) covers the watch list, the
-event a handler receives, a handler skeleton, replaying and troubleshooting. Its
-Toha template adds the watch list and a wiki page to a workspace:
+[skills/release-watch](skills/release-watch/SKILL.md) covers the watch list, the event a handler receives, a handler skeleton, replaying and troubleshooting. Its Toha template adds the watch list and a wiki page to a workspace:
 
 ```sh
 toha apply /workflows/main/skills/release-watch <worktree of workspace/<slug>> --trust
 ```
 
-Tests: `tests/release-watch/watch.sh` runs `release-watch` against `file://`
-fixtures (recorded T3 Code feeds and generated ones) with `dagu` and `notify-send`
-stubbed. It covers parsing, first polls, the latest link, prereleases, coalescing,
-the feed gap, failed and duplicate enqueues and their pending retries, replay, webhook routing and
-the Trowel snippet. `tests/release-watch/standard-dag.sh` verifies the standard
-schedule with an older shared script in an isolated Dagu run.
-`tests/reactions/reactions.sh` runs `gh-workflow-run` and
-`artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s
-per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-watch sub-DAGs.
+Tests: `tests/release-watch/watch.sh` runs `release-watch` against `file://` fixtures (recorded T3 Code feeds and generated ones) with `dagu` and `notify-send` stubbed. It covers parsing, first polls, the latest link, prereleases, coalescing, the feed gap, failed and duplicate enqueues and their pending retries, replay, webhook routing and the Trowel snippet. `tests/release-watch/standard-dag.sh` verifies the standard schedule with an older shared script in an isolated Dagu run. `tests/reactions/reactions.sh` runs `gh-workflow-run` and `artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-watch sub-DAGs.
 
 ## Upstream watch
 
-Issues and pull requests we raise in repositories outside Wyrd Company are listed
-in `/workflows/local/upstream-watches.yml`. The standard workflow
-`standard-upstream-watch` polls them every 15 minutes, and closed ones once a day.
-For each item that changed, `upstream-watch-handle` sends the item link and
-summary to T3. It uses the configured thread ID when supplied and otherwise
-opens or reuses a thread in the watch's project. Add a watch with
-`upstream-watch add <url> --project <path>` right after posting.
-[skills/upstream-watch](skills/upstream-watch/SKILL.md) covers how to update a
-watch's destination or handling prompt, what counts as a change and when a watch
-ends. The procedure for raising and answering outside issues is the `upstream`
-skill in the skills repository.
+Issues and pull requests we raise in repositories outside Wyrd Company are listed in `/workflows/local/upstream-watches.yml`. The standard workflow `standard-upstream-watch` polls them every 15 minutes, and closed ones once a day. For each item that changed, `upstream-watch-handle` sends the item link and summary to T3. It uses the configured thread ID when supplied and otherwise opens or reuses a thread in the watch's project. Add a watch with `upstream-watch add <url> --project <path>` right after posting. [skills/upstream-watch](skills/upstream-watch/SKILL.md) covers how to update a watch's destination or handling prompt, what counts as a change and when a watch ends. The procedure for raising and answering outside issues is the `upstream` skill in the skills repository.
 
-Run `tests/upstream-watch/watch.py` to exercise a fake GitHub API and the Dagu
-delivery workflow with T3 stubbed.
+Run `tests/upstream-watch/watch.py` to exercise a fake GitHub API and the Dagu delivery workflow with T3 stubbed.
 
 ## Memory push
 
-Mnemonic commits a project's memories to that project's branch of the `memory`
-repository and never pushes it (`mutationPushMode: main-only`), so the nightly
-Kaizen run could read only the vault's `main`. `bin/memory-push`, run by
-`sub-dags/memory-push-run.yml`, pushes every store in a workspace: the vault clone and
-each worktree of `/repos/memory.git`, found on every run. A store behind its
-upstream is rebased in a throwaway worktree, so a conflict is aborted with the
-store untouched; a store ahead is pushed, never forced; staged and uncommitted
-files are counted and never committed. A detached HEAD or a branch with no
-upstream is skipped and reported; a rebase that would lose a change (a merge
-commit's own edits) fails the store instead of moving it. One line per store, and the run fails when any
-store failed.
+Mnemonic commits a project's memories to that project's branch of the `memory` repository and never pushes it (`mutationPushMode: main-only`), so the nightly Kaizen run could read only the vault's `main`. `bin/memory-push`, run by `sub-dags/memory-push-run.yml`, pushes every store in a workspace: the vault clone and each worktree of `/repos/memory.git`, found on every run. A store behind its upstream is rebased in a throwaway worktree, so a conflict is aborted with the store untouched; a store ahead is pushed, never forced; staged and uncommitted files are counted and never committed. A detached HEAD or a branch with no upstream is skipped and reported; a rebase that would lose a change (a merge commit's own edits) fails the store instead of moving it. One line per store, and the run fails when any store failed.
 
-[`standard-memory-push`](standard/standard-memory-push.yml) runs in every workspace
-nightly at 00:30 UTC.
-[skills/memory-push](skills/memory-push/SKILL.md) has the details.
+[`standard-memory-push`](standard/standard-memory-push.yml) runs in every workspace nightly at 00:30 UTC. [skills/memory-push](skills/memory-push/SKILL.md) has the details.
 
 `tests/memory-push/push.sh` exercises synchronization, skipped stores, conflicts, uncommitted files, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs in temporary repositories. It wraps Git to verify that pushes are never forced.

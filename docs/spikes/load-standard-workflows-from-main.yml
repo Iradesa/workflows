@@ -11,11 +11,7 @@ objective:
   - Can `toha apply --update` roll a template change out to a workspace's branch unattended, and what does it do on a conflict or a new question?
 background:
   current-design: >-
-    A workflow that every workspace should run reaches a workspace only as a
-    copy in its `workspace/<slug>` branch, made by applying a toha template by
-    hand. Dagu loads DAGs from `dags_dir` (`/workflows/local/dags`) with
-    `dag_discovery.recursive: true`, and sub-DAGs from `alt_dags_dir`
-    (`/workflows/main/sub-dags`).
+    A workflow that every workspace should run reaches a workspace only as a copy in its `workspace/<slug>` branch, made by applying a toha template by hand. Dagu loads DAGs from `dags_dir` (`/workflows/local/dags`) with `dag_discovery.recursive: true`, and sub-DAGs from `alt_dags_dir` (`/workflows/main/sub-dags`).
   problems:
     - Whether a standard DAG could live outside the workspace's branch at all was not known.
     - Whether toha could keep the copies current unattended was not known.
@@ -24,9 +20,7 @@ ideas:
   - Apply a toha template from a Git address to a scratch Git repository, then change the template and run `--update` for each case.
 environment:
   location: >-
-    Scratch folders under `/tmp` in the Kaizen workspace, each with its own
-    Dagu config, data and log folders, removed afterwards. No DAG, config or
-    checkout of the workspace was changed.
+    Scratch folders under `/tmp` in the Kaizen workspace, each with its own Dagu config, data and log folders, removed afterwards. No DAG, config or checkout of the workspace was changed.
   tools:
     - Dagu 2.27.0 (`dagu scheduler`, `dagu ls`, `dagu start`)
     - toha, from brew, through the scripted route (`--answers`)
@@ -74,15 +68,7 @@ findings:
     notes: |
       In the review's scratch scheduler, turning `dag_discovery.symlinks` on in the config file had no effect until Dagu restarted. With it on, a replaced link target was read on the next scheduled run with no restart.
 conclusion: >-
-  Met. A standard DAG copied from `main` into a subfolder of `dags_dir`, such
-  as `dags/_standard/`, is listed and scheduled with no Dagu setting. A file
-  link to `main` works too once `dag_discovery.symlinks` is on, but it
-  follows the `/workflows/main` checkout, and two updaters fast-forwarding
-  that checkout at once can leave it stuck. Copying from the repository,
-  where the only write is a fetch, avoids that. Rolling copies out with toha
-  would need every workspace re-applied from a Git address, and an
-  unattended caller that runs toha in a throwaway worktree and checks
-  `merge.conflicted`, because a conflict reports success.
+  Met. A standard DAG copied from `main` into a subfolder of `dags_dir`, such as `dags/_standard/`, is listed and scheduled with no Dagu setting. A file link to `main` works too once `dag_discovery.symlinks` is on, but it follows the `/workflows/main` checkout, and two updaters fast-forwarding that checkout at once can leave it stuck. Copying from the repository, where the only write is a fetch, avoids that. Rolling copies out with toha would need every workspace re-applied from a Git address, and an unattended caller that runs toha in a throwaway worktree and checks `merge.conflicted`, because a conflict reports success.
 next-steps:
   - Set `catchup_window` explicitly on every standard DAG.
   - Have one writer only for each checkout that automation fast-forwards.
