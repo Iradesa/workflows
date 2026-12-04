@@ -16,7 +16,7 @@ params:
   - PROJECT: ""  # where the thread opens
   - THREAD_ID: ""  # optional destination thread
   - PROMPT_B64: ""  # optional handling instructions, passed as literal text
-  - CHANGES: ""  # one line per change: kind, actor and link; no GitHub text
+  - CHANGES: ""  # one line per change with its kind, actor, link and sanitized details
   - COUNT: ""
 
 timeout_sec: 3900

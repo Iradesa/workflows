@@ -42,8 +42,12 @@ MEMBERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 HANDLER_DAG = "/workflows/main/sub-dags/upstream-watch-handle.yml"
 USER_AGENT = "upstream-watch (workflows)"
 DAY = 86400
+NO_CHECKS_AFTER = datetime.timedelta(minutes=15)
 RUN_ID_MAX = 63  # Dagu rejects longer run IDs
 SUMMARY_LINES = 30
+PASSING = {"success", "neutral", "skipped"}
+CHECK_FAILURES = {"failure", "cancelled", "timed_out"}
+STATUS_FAILURES = {"failure", "error"}
 
 # Timeline events that count as a change, and what to call them. Events not listed
 # (subscribed, mentioned, committed, head_ref_force_pushed and so on) are ignored: pushes
@@ -89,6 +93,12 @@ def log(msg):
 
 class Fail(Exception):
     pass
+
+
+class HttpFail(Fail):
+    def __init__(self, path, status):
+        super().__init__(f"GET {path}: HTTP {status}")
+        self.status = status
 
 
 def now():
@@ -260,7 +270,7 @@ def api(path, etag=None):
     except urllib.error.HTTPError as e:
         if e.code == 304:
             return 304, None, etag, None
-        raise Fail(f"GET {path}: HTTP {e.code}")
+        raise HttpFail(path, e.code)
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise Fail(f"GET {path}: {e}")
 
@@ -293,21 +303,56 @@ def editor(w):
     return ((item.get("editor") or {}).get("login")) or ""
 
 
-def api_all(path):
+def api_all(path, field=None):
     sep = "&" if "?" in path else "?"
     items, nxt = [], f"{path}{sep}per_page=100"
     while nxt:
         _, body, _, nxt = api(nxt)
-        items.extend(body or [])
+        items.extend((body.get(field) if field else body) or [])
     return items
+
+
+PR_QUERY = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { %s } } }"""
+REVIEW_EDITS = PR_QUERY % """
+  reviews(first: 100, after: $cursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id submittedAt lastEditedAt url author { login } editor { login } }
+  }"""
+REQUIRED_CHECKS = PR_QUERY % """
+  headRefOid baseRefName
+  statusCheckRollup {
+    commit { oid }
+    contexts(first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ... on CheckRun {
+          name status conclusion isRequired(pullRequestNumber: $number)
+          checkSuite { app { databaseId } }
+        }
+        ... on StatusContext { context state isRequired(pullRequestNumber: $number) }
+      }
+    }
+  }"""
+QUEUE_REASONS = """query($ids: [ID!]!) {
+  nodes(ids: $ids) { ... on RemovedFromMergeQueueEvent { id reason } } }"""
+
+
+def pr_data(w, query, cursor):
+    data = graphql(query, {"owner": w["owner"], "name": w["repo"], "number": w["number"],
+                           "cursor": cursor})
+    pull = (data.get("repository") or {}).get("pullRequest")
+    if pull is None:
+        raise Fail("POST /graphql: pull request missing")
+    return pull
 
 
 # --- what changed ----------------------------------------------------------
 
 
 def clean(text, limit=80):
-    """Text from GitHub as it may appear in params: no shell or Dagu expansion characters."""
-    text = re.sub(r"[^A-Za-z0-9 _.,:/#@()+=-]", "_", str(text or ""))
+    """Text from GitHub for JSON parameters and the handler's quoted message."""
+    text = re.sub(r"[^A-Za-z0-9 _.,:/#@()+=?-]", "_", str(text or ""))
     return text[:limit]
 
 
@@ -329,6 +374,49 @@ def quotes(body, own):
 def actor_of(item):
     who = item.get("user") or item.get("actor") or item.get("author") or {}
     return (who.get("login") if isinstance(who, dict) else "") or ""
+
+
+def change(key, event, kind, url, *, actor="", when="", detail=""):
+    return {"key": key, "event": event, "kind": kind, "actor": actor, "when": when,
+            "detail": detail, "url": url, "body": "", "association": ""}
+
+
+def review_edits(w):
+    cursor = None
+    while True:
+        page = pr_data(w, REVIEW_EDITS, cursor)["reviews"]
+        for review in page["nodes"]:
+            submitted = parse_time(review.get("submittedAt")) if review else None
+            edited = parse_time(review.get("lastEditedAt")) if review else None
+            if submitted and edited and edited > submitted:
+                when = review["lastEditedAt"]
+                actor = actor_of({"user": review.get("editor"), "author": review.get("author")})
+                yield change(f"review-edit:{review['id']}:{when}", "review_edit",
+                             "review summary edited", review["url"], actor=actor, when=when)
+        page_info = page["pageInfo"]
+        if not page_info["hasNextPage"]:
+            return
+        cursor = page_info["endCursor"]
+
+
+def queue_removals(timeline, pull, previous):
+    removals = [e for e in timeline if e.get("event") == "removed_from_merge_queue"
+                and e.get("node_id") and e["node_id"] not in previous]
+    for start in range(0, len(removals), 100):
+        batch = removals[start:start + 100]
+        data = graphql(QUEUE_REASONS, {"ids": [e["node_id"] for e in batch]})
+        reasons = {node["id"]: node.get("reason") for node in data["nodes"] if node and node.get("id")}
+        for e in batch:
+            reason = (reasons.get(e["node_id"]) or "").strip()
+            when = e.get("created_at") or ""
+            removed_at, merged_at = parse_time(when), parse_time(pull.get("merged_at"))
+            # GitHub can post the removal a second before it records the merge.
+            likely_merge = merged_at and removed_at and removed_at >= merged_at - datetime.timedelta(seconds=1)
+            if reason.lower() == "merged" or (not reason and likely_merge):
+                continue
+            yield change(f"queue-removal:{e['node_id']}", "queue_removal",
+                         "removed from merge queue", f"{pull['html_url']}#event-{e['id']}",
+                         actor=actor_of(e), when=when, detail=reason.replace("_", " "))
 
 
 def candidates(w, item_url, timeline, review_comments):
@@ -381,7 +469,7 @@ def candidates(w, item_url, timeline, review_comments):
 def relevant(w, role, c, own, orgs):
     """Whether a change should reach the thread: never our own; on an item we only
     commented on, only replies to us, members' comments, and state and label changes."""
-    if c["actor"].lower() == w["operator"].lower():
+    if c.get("baseline") or c["actor"].lower() == w["operator"].lower():
         return False
     if c["event"] == "cross-referenced":
         source = URL_RE.fullmatch(c["url"])
@@ -408,13 +496,222 @@ def checks_change(pull, runs, status):
         results.append((s.get("context", ""), {"error": "failure"}.get(s["state"], s["state"])))
     if not results:
         return None
-    bad = sorted(n for n, c in results if c not in ("success", "neutral", "skipped"))
+    bad = sorted(n for n, c in results if c not in PASSING)
     digest = hashlib.sha256(json.dumps(sorted(results)).encode()).hexdigest()[:12]
     detail = f"{len(results) - len(bad)} passed, {len(bad)} not" + (
         f" ({', '.join(bad[:5])}{', ...' if len(bad) > 5 else ''})" if bad else "")
-    return {"key": f"checks:{head}:{digest}", "event": "checks", "kind": "checks finished",
-            "actor": "", "when": "", "detail": detail,
-            "url": f"{pull['html_url']}/checks?sha={head}", "body": "", "association": ""}
+    return change(f"checks:{head}:{digest}", "checks", "checks finished",
+                  f"{pull['html_url']}/checks?sha={head}", detail=detail)
+
+
+def required_contexts(repo, branch):
+    """Read the legacy rules and the active rulesets from public branch endpoints."""
+    branch = urllib.parse.quote(branch, safe="")
+    try:
+        _, body, _, _ = api(f"{repo}/branches/{branch}")
+        rules = api_all(f"{repo}/rules/branches/{branch}")
+    except HttpFail as e:
+        if e.status in (403, 404):
+            return None
+        raise
+    protection = (body.get("protection") or {}).get("required_status_checks") or {}
+    if protection.get("enforcement_level") == "off":
+        protection = {}
+    legacy = {(c["context"], max(c.get("app_id") or 0, 0)) for c in protection.get("checks", [])}
+    legacy.update((name, 0) for name in set(protection.get("contexts", [])) - {name for name, _ in legacy})
+    ruleset = {(c["context"], max(c.get("integration_id") or 0, 0))
+               for rule in rules if rule["type"] == "required_status_checks"
+               for c in rule["parameters"]["required_status_checks"]}
+    return legacy | ruleset
+
+
+def required_passed(w, pull, expected):
+    """GitHub marks each context's role for this PR, but absent contexts have no row."""
+    required, optional_pending = [], False
+    cursor = None
+    while True:
+        pr = pr_data(w, REQUIRED_CHECKS, cursor)
+        head, base = pull["head"]["sha"], pull["base"]["ref"]
+        rollup = pr["statusCheckRollup"]
+        if pr["headRefOid"] != head or pr["baseRefName"] != base or not rollup or rollup["commit"]["oid"] != head:
+            return None
+        page = rollup["contexts"]
+        for c in page["nodes"]:
+            if not c or c.get("isRequired") not in (True, False):
+                return None
+            is_check = "status" in c
+            result = (c.get("conclusion") or "").lower() if is_check else c["state"].lower()
+            pending = c["status"] != "COMPLETED" if is_check else result in ("pending", "expected")
+            if not c["isRequired"]:
+                optional_pending |= pending
+                continue
+            if pending or result not in PASSING:
+                return None
+            app = ((c.get("checkSuite") or {}).get("app") or {}).get("databaseId")
+            required.append((c["name"] if is_check else c["context"], app, is_check))
+        page_info = page["pageInfo"]
+        if not page_info["hasNextPage"]:
+            break
+        cursor = page_info["endCursor"]
+    # For a status, GitHub's per-PR isRequired is the source of the app match.
+    missing = any(not any(name == label and (not app_id or app == app_id or not is_check)
+                          for label, app, is_check in required)
+                  for name, app_id in expected)
+    if missing or not optional_pending:
+        return None
+    return sorted({name for name, _, _ in required})
+
+
+def deployment_approvals(repo, run_id):
+    _, deployments, _, _ = api(f"{repo}/actions/runs/{run_id}/pending_deployments")
+    for deployment in deployments:
+        environment = deployment.get("environment") or {}
+        if deployment.get("reviewers"):
+            yield environment
+            continue
+        name = environment.get("name")
+        if not name:
+            continue
+        # GitHub can omit team reviewers from the pending deployment list for outside callers.
+        try:
+            path = f"{repo}/environments/{urllib.parse.quote(name, safe='')}"
+            _, config, _, _ = api(path)
+        except HttpFail as e:
+            if e.status in (403, 404):
+                continue
+            raise
+        if any(rule.get("type") == "required_reviewers" and rule.get("reviewers")
+               for rule in config.get("protection_rules", [])):
+            yield environment
+
+
+def workflow_events(w, repo, pull, workflows, checks_url):
+    """Find approvals and startup failures for this PR, even before a workflow has jobs."""
+    head = pull["head"]
+    head_repo = (head.get("repo") or {}).get("full_name", "").lower()
+    unique = None
+    approvals, failures = [], []
+    for run in workflows:
+        if run["event"] != "pull_request":
+            continue
+        action_required = "action_required" in (run["status"], run["conclusion"])
+        startup_failed = run["status"] == "completed" and run["conclusion"] == "startup_failure"
+        if not (action_required or startup_failed or run["status"] == "waiting"):
+            continue
+        associated = run["pull_requests"]
+        if associated:
+            if w["number"] not in associated:
+                continue
+        else:
+            if not head_repo or run["head_repo"].lower() != head_repo or run["head_branch"] != head.get("ref"):
+                continue
+            if unique is None:
+                search = urllib.parse.urlencode({"state": "open", "head": f"{head_repo.split('/')[0]}:{head['ref']}"})
+                matches = api_all(f"{repo}/pulls?{search}")
+                unique = [p["number"] for p in matches if p["head"]["sha"] == head["sha"]] == [w["number"]]
+            if not unique:
+                continue
+        run_key = f"{head['sha']}:{run['id']}:{run['attempt']}"
+        url = run["url"] or checks_url
+        if startup_failed:
+            failures.append(change(f"workflow-startup-failure:{run_key}", "check_failure",
+                                   "workflow failed to start", url, detail=run["name"]))
+            continue
+        environments = [{}] if action_required else deployment_approvals(repo, run["id"])
+        for environment in environments:
+            env_name = environment.get("name")
+            env_id = environment.get("id") or environment.get("node_id") or env_name
+            suffix = f":environment:{env_id}" if env_id else ""
+            detail = f"{run['name']} / {env_name}" if env_name else run["name"]
+            approvals.append(change(f"workflow-approval:{run_key}{suffix}", "workflow_approval",
+                                    "CI waiting for maintainer approval", url, detail=detail))
+    return approvals, failures
+
+
+def workflow_snapshot(run):
+    return {"id": run["id"], "status": run["status"], "conclusion": run.get("conclusion"),
+            "event": run["event"], "attempt": run.get("run_attempt") or 1, "url": run.get("html_url"),
+            "name": run["name"], "head_repo": (run.get("head_repository") or {}).get("full_name", ""),
+            "head_branch": run.get("head_branch"), "head_sha": run["head_sha"],
+            "pull_requests": [p["number"] for p in run.get("pull_requests") or []]}
+
+
+def check_changes(w, repo, pull, runs, statuses, workflows, info, old, at):
+    head = pull["head"]["sha"]
+    url = f"{pull['html_url']}/checks?sha={head}"
+    same_head = old.get("head") == head
+    baseline = same_head and not old.get("check_events_initialized")
+    info["check_events_initialized"] = True
+    pending_checks = any(r["status"] != "completed" for r in runs) or any(s["state"] == "pending" for s in statuses)
+    approvals, startup_failures = workflow_events(w, repo, pull, workflows, url)
+    pending_workflows = bool(approvals) or any(run["status"] != "completed" for run in workflows)
+    failures = [
+        change(f"check-failure:{head}:run:{r['id']}:{r.get('completed_at')}:{r['conclusion']}",
+               "check_failure", "check cancelled" if r["conclusion"] == "cancelled" else "check failed",
+               url, detail=r["name"])
+        for r in runs if r.get("id") and r["status"] == "completed" and r.get("conclusion") in CHECK_FAILURES
+    ]
+    last_statuses = old.get("status", []) if same_head else []
+    already_failing = {s["context"] for s in last_statuses if s["state"] in STATUS_FAILURES}
+    failures.extend(
+        change(f"check-failure:{head}:status:{s['id']}:{s['state']}", "check_failure", "status failed", url,
+               detail=s["context"])
+        for s in statuses if s.get("id") and s["state"] in STATUS_FAILURES and s["context"] not in already_failing
+    )
+    # Mark terminal failures seen even when the completion summary is the only wake.
+    for c in failures:
+        c["baseline"] = baseline or not (pending_checks or pending_workflows)
+    yield from failures
+    # Jobless failures and approval holds do not appear in the all-checks results.
+    for c in startup_failures + approvals:
+        c["baseline"] = baseline
+        yield c
+
+    was_draft = (old.get("pull") or {}).get("draft")
+    since = old.get("checks_empty_since") if same_head and not was_draft else iso(at)
+    if runs or statuses or workflows or pull.get("draft"):
+        since = None
+    expired = since and at - parse_time(since) >= NO_CHECKS_AFTER
+    if (expired or (pending_checks and not approvals)) and pull["base"].get("ref"):
+        expected = required_contexts(repo, pull["base"]["ref"])
+        if expired and expected is not None:
+            if expected:
+                yield change(f"checks-missing:{head}", "checks_missing", "no checks after 15 minutes", url)
+            since = None
+        if pending_checks and not approvals and expected:
+            passed = required_passed(w, pull, expected)
+            if passed:
+                digest = hashlib.sha256(json.dumps([sorted(expected), passed]).encode()).hexdigest()[:12]
+                c = change(f"required-passed:{head}:{pull['base']['ref']}:{digest}", "required_passed",
+                           "required checks passed", url, detail="optional checks still running")
+                c["baseline"] = baseline
+                yield c
+    info["checks_empty_since"] = since
+
+    if not pending_workflows:
+        finished = checks_change(pull, runs, {"statuses": statuses})
+        if finished:
+            yield finished
+
+
+def conflict_change(pull, old, info, seen):
+    """Remember a conflict through unknown mergeability until GitHub confirms it cleared."""
+    pair = f"{pull['head']['sha']}:{pull['base']['sha']}"
+    previous = old.get("conflict") or {}
+    active = previous.get("pair") == pair and previous.get("active")
+    occurrence = previous.get("occurrence", 0)
+    state = pull.get("mergeable_state")
+    if state == "dirty" or pull.get("mergeable") is False:
+        info["conflict"] = {"pair": pair, "active": True, "occurrence": occurrence}
+        if not active:
+            # The unsuffixed key was used before conflict episodes were tracked.
+            if not previous and f"conflict:{pair}" in seen and old.get("mergeable_state") in ("dirty", "unknown", ""):
+                return None
+            info["conflict"]["occurrence"] += 1
+            return change(f"conflict:{pair}:{occurrence + 1}", "conflict", "merge conflict", pull["html_url"])
+    elif pull.get("mergeable") is True or state in ("clean", "blocked", "behind", "unstable", "has_hooks"):
+        info["conflict"] = {"pair": pair, "active": False, "occurrence": occurrence}
+    return None
 
 
 # --- state -----------------------------------------------------------------
@@ -466,14 +763,14 @@ def push_change(w, pull, commit):
             "url": f"{pull['html_url']}/commits/{sha}"}
 
 
-def observe(w, st):
-    """Reads the item. Returns (info, changes): info is what state keeps, and changes every
-    candidate change, or None when no source changed since st.
+def observe(w, st, at):
+    """Reads the item. Returns the baseline and every candidate change.
 
     Each source is asked with its own conditional request, since a change to one does not
     always show in another: a cross-reference does not touch the issue, and a commit status
     touches neither the pull request nor its check runs."""
     o, r, n = w["owner"], w["repo"], w["number"]
+    repo = f"/repos/{o}/{r}"
     st = st or {}
     old = st.get("info") or {}
     tags = dict(st.get("etags") or {})
@@ -487,62 +784,106 @@ def observe(w, st):
         changed = changed or status == 200
         return body, nxt
 
-    issue, _ = ask("issue", f"/repos/{o}/{r}/issues/{n}")
+    def snapshot(name, path, field, fields, etag_ok):
+        nonlocal changed
+        tag = tags.get(name) if etag_ok and name in old else None
+        status, body, etag, nxt = api(path, tag)
+        tags[name] = etag
+        if status == 304:
+            return old[name]
+        items = body[field]
+        if nxt or len(items) == 100:
+            # A full first page can stay unchanged while entries land on the next page.
+            tags.pop(name, None)
+        while nxt:
+            _, body, _, nxt = api(nxt)
+            items.extend(body[field])
+        info[name] = [fields(item) for item in items]
+        changed |= info[name] != old.get(name)
+        return info[name]
+
+    issue, _ = ask("issue", f"{repo}/issues/{n}")
     if issue:
         info.update({"state": issue["state"], "updated_at": issue.get("updated_at") or "",
                      "closed_at": issue.get("closed_at") or "", "url": issue["html_url"],
                      "kind": "pull" if issue.get("pull_request") else "issue",
                      "author": (issue.get("user") or {}).get("login", ""),
                      "body_hash": hashlib.sha256((issue.get("body") or "").encode()).hexdigest()})
+    # The role is fixed when the watch is added: a transferred item keeps it.
+    info["role"] = old.get("role") or (
+        "author" if info.get("author", "").lower() == w["operator"].lower() else "commenter")
+    author = info["role"] == "author"
+    open_item = info["state"] == "open"
     # The timeline lists oldest first, so the page where the next entry would land is where
     # anything new appears: past a full last page, that is the empty page after it. A 304
     # carries no Link header, so a full last page asked again would not show a new page.
     page = int(old.get("timeline_page") or 1)
-    _, nxt = ask(f"timeline:{page}", f"/repos/{o}/{r}/issues/{n}/timeline?per_page=100&page={page}")
+    _, nxt = ask(f"timeline:{page}", f"{repo}/issues/{n}/timeline?per_page=100&page={page}")
     changed = changed or bool(nxt)
     pull = None
+    checks = []
     if info.get("kind") == "pull":
-        pull, _ = ask("pull", f"/repos/{o}/{r}/pulls/{n}")
+        pull, _ = ask("pull", f"{repo}/pulls/{n}", "pull" in old)
         if pull:
+            info["pull"] = {k: pull.get(k) for k in ("html_url", "head", "base", "draft",
+                                                   "merged_at", "mergeable", "mergeable_state")}
+            for ref in ("head", "base"):
+                branch = info["pull"][ref]
+                info["pull"][ref] = {k: branch[k] for k in ("sha", "ref") if k in branch}
+                if branch.get("repo"):
+                    info["pull"][ref]["repo"] = {"full_name": branch["repo"]["full_name"]}
             info.update({"head": pull["head"]["sha"], "mergeable_state": pull.get("mergeable_state") or "",
                          "pull_url": pull["html_url"]})
-        same = info.get("head") == old.get("head")
-        ask("checks", f"/repos/{o}/{r}/commits/{info['head']}/check-runs?per_page=100", same)
-        ask("status", f"/repos/{o}/{r}/commits/{info['head']}/status", same)
+        pull = info["pull"]
+        head = info["head"]
+        same = head == old.get("head")
+        runs = snapshot("checks", f"{repo}/commits/{head}/check-runs?per_page=100", "check_runs",
+                        lambda r: {k: r.get(k) for k in ("id", "name", "status", "conclusion", "completed_at")}, same)
+        statuses = snapshot("status", f"{repo}/commits/{head}/status?per_page=100", "statuses",
+                            lambda s: {k: s.get(k) for k in ("id", "context", "state")}, same)
+        if author and open_item:
+            workflows = snapshot("workflows", f"{repo}/actions/runs?head_sha={head}&per_page=100",
+                                 "workflow_runs", workflow_snapshot, same)
+            workflows = [run for run in workflows if run["head_sha"] == head]
+            checks = list(check_changes(w, repo, pull, runs, statuses, workflows, info, old, at))
+        else:
+            finished = checks_change(pull, runs, {"statuses": statuses})
+            if finished:
+                checks.append(finished)
     info["etags"] = tags
-    if not changed:
-        return info, None
     url = info["url"]
-    timeline = api_all(f"/repos/{o}/{r}/issues/{n}/timeline")
-    info["timeline_page"] = len(timeline) // 100 + 1
-    review_comments = api_all(f"/repos/{o}/{r}/pulls/{n}/comments") if info["kind"] == "pull" else []
-    changes = candidates(w, url, timeline, review_comments)
-    if info["kind"] == "pull":
-        if pull is None:
-            _, pull, _, _ = api(f"/repos/{o}/{r}/pulls/{n}")
-        head = pull["head"]["sha"]
-        _, cbody, _, _ = api(f"/repos/{o}/{r}/commits/{head}/check-runs?per_page=100")
-        _, cstat, _, _ = api(f"/repos/{o}/{r}/commits/{head}/status")
-        c = checks_change(pull, (cbody or {}).get("check_runs") or [], cstat)
-        if c:
-            changes.append(c)
+    changes = []
+    if changed:
+        timeline = api_all(f"{repo}/issues/{n}/timeline")
+        info["timeline_page"] = len(timeline) // 100 + 1
+        review_comments = api_all(f"{repo}/pulls/{n}/comments") if pull else []
+        changes.extend(candidates(w, url, timeline, review_comments))
+        if pull and author:
+            previous = set(old.get("queue_seen", []))
+            if "queue_seen" in old:
+                changes.extend(queue_removals(timeline, pull, previous))
+            info["queue_seen"] = sorted(previous | {e["node_id"] for e in timeline
+                                        if e.get("event") == "removed_from_merge_queue" and e.get("node_id")})
+        info["own"] = [c["body"] for c in changes if c["actor"].lower() == w["operator"].lower() and c["body"]]
+    if pull:
+        changes.extend(checks)
+        if author:
+            for c in review_edits(w):
+                c["baseline"] = not old.get("review_edits_initialized")
+                changes.append(c)
+            info["review_edits_initialized"] = True
         if old.get("head") and old["head"] != head:
-            _, commit, _, _ = api(f"/repos/{o}/{r}/commits/{head}")
+            _, commit, _, _ = api(f"{repo}/commits/{head}")
             changes.append(push_change(w, pull, commit))
-        if info.get("mergeable_state") == "dirty":
-            changes.append({"key": f"conflict:{head}:{pull['base']['sha']}",
-                            "event": "conflict", "kind": "merge conflict", "actor": "",
-                            "when": "", "detail": "", "body": "", "association": "",
-                            "url": url})
+        if author and open_item:
+            conflict = conflict_change(pull, old, info, st.get("seen") or ())
+            if conflict:
+                changes.append(conflict)
     if issue and old.get("body_hash") and old["body_hash"] != info["body_hash"]:
         # Keyed by when, so an edit back to an earlier text is still an edit
         changes.append({"key": f"body:{info['body_hash']}:{info['updated_at']}", "event": "body",
                         "kind": "description edited", "actor": editor(w), "when": "", "detail": "",
                         "body": "", "association": "", "url": url})
-    info["own"] = [c["body"] for c in changes if c["actor"].lower() == w["operator"].lower() and c["body"]]
-    # The role is fixed when the watch is added: a transferred item keeps it
-    info["role"] = old.get("role") or (
-        "author" if info.get("author", "").lower() == w["operator"].lower() else "commenter")
     return info, changes
 
 
@@ -641,19 +982,16 @@ def poll_one(w, dry_run, orgs):
             return failed(error)
         st.pop("pending")
         st.setdefault("info", {})["last_change"] = iso(at)
-    info, changes = observe(w, st)
+    info, changes = observe(w, st, at)
     tags = info.pop("etags")
     own = info.pop("own", [])
-    if changes is not None:
-        fresh = [c for c in changes if c["key"] not in seen]
-        if first:
-            log(f"{w['key']}: first look; recording {len(fresh)} existing changes as seen")
-            todo = []
-        else:
-            todo = [c for c in fresh if relevant(w, info["role"], c, own, orgs)]
-        seen.update(c["key"] for c in fresh)
-    else:
+    fresh = {c["key"]: c for c in changes if c["key"] not in seen}
+    if first:
+        log(f"{w['key']}: first look; recording {len(fresh)} existing changes as seen")
         todo = []
+    else:
+        todo = [c for c in fresh.values() if relevant(w, info["role"], c, own, orgs)]
+    seen.update(fresh)
     # Changes beyond one run's worth wait in state for the next poll, saved with the
     # baseline they were found against, since some (a push, an edit) are not found again
     queued = {c["key"] for c in todo}
@@ -743,7 +1081,7 @@ def cmd_add(args, settings):
     operator = operator or env("UPSTREAM_WATCH_OPERATOR", "") or operator_login()
     w = {"owner": owner, "repo": repo, "number": number, "key": k, "operator": operator,
          "url": url, "project": project}
-    info, changes = observe(w, None)
+    info, changes = observe(w, None, now())
     tags = info.pop("etags")
     info.pop("own", None)
     canonical = info.get("pull_url") or info["url"]
