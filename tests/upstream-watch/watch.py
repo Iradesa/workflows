@@ -328,6 +328,22 @@ c.run("poll")
 q = c.enqueued()
 check("a cross-reference alone is noticed", len(q) == 1 and "other/repo/issues/3" in q[0]["CHANGES"])
 
+c = Case("own-cross-references")
+c.add()
+for owner, actor in (("Acme-Fork", "acme-codex[bot]"), ("acme-up", "another-operator")):
+    c.timeline.append({"event": "cross-referenced", "actor": {"login": actor},
+                       "created_at": "2026-11-21T00:00:00Z",
+                       "source": {"issue": {"html_url": f"https://github.com/{owner}/tool/pull/3"}}})
+c.publish()
+r = c.run("poll")
+check("cross-references from our organisations do not enqueue a run", r.returncode == 0 and not c.enqueued())
+c.timeline.append(comment(2, "maintainer", "upstream reply", "MEMBER"))
+c.touch()
+c.run("poll")
+q = c.enqueued()
+check("an upstream reply still reaches the watch without our cross-references",
+      len(q) == 1 and q[0]["COUNT"] == "1" and "issuecomment-2" in q[0]["CHANGES"])
+
 c = Case("long-timeline")
 for i in range(100):
     c.timeline.append(comment(200 + i, "maintainer", f"old {i}", "MEMBER"))

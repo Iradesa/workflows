@@ -378,11 +378,15 @@ def candidates(w, item_url, timeline, review_comments):
     return out
 
 
-def relevant(w, role, c, own):
+def relevant(w, role, c, own, orgs):
     """Whether a change should reach the thread: never our own; on an item we only
     commented on, only replies to us, members' comments, and state and label changes."""
     if c["actor"].lower() == w["operator"].lower():
         return False
+    if c["event"] == "cross-referenced":
+        source = URL_RE.fullmatch(c["url"])
+        if source and source[1].lower() in orgs:
+            return False
     if role == "author":
         return True
     if c["event"] in ("commented", "review_comment"):
@@ -600,7 +604,7 @@ def ended(info, at):
     return last is not None and (at - last).total_seconds() >= quiet
 
 
-def poll_one(w, dry_run):
+def poll_one(w, dry_run, orgs):
     """Returns an error for the poll to report, or None.
 
     A batch is saved as pending before Dagu is asked to run it, and replayed under the
@@ -646,7 +650,7 @@ def poll_one(w, dry_run):
             log(f"{w['key']}: first look; recording {len(fresh)} existing changes as seen")
             todo = []
         else:
-            todo = [c for c in fresh if relevant(w, info["role"], c, own)]
+            todo = [c for c in fresh if relevant(w, info["role"], c, own, orgs)]
         seen.update(c["key"] for c in fresh)
     else:
         todo = []
@@ -683,10 +687,11 @@ def poll_one(w, dry_run):
 def cmd_poll(dry_run):
     held = lock()
     watches = load_watches()
+    orgs = own_orgs() if watches else set()
     failed = []
     for w in watches:
         try:
-            err = poll_one(w, dry_run)
+            err = poll_one(w, dry_run, orgs)
         except Fail as e:
             err = str(e)
         except Exception as e:  # a bug for one watch must not stop the others
