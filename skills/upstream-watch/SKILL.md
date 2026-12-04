@@ -5,11 +5,11 @@ description: Use when an issue, comment or pull request we posted to a repositor
 
 # Upstream watch
 
-A workspace lists the outside issues and pull requests it raised in `/workflows/local/upstream-watches.yml`. Every 15 minutes the standard workflow `standard-upstream-watch` runs `upstream-watch poll`. For each item that changed, it starts `upstream-watch-handle` once. That opens or reuses one T3 thread per item, titled `Upstream: <owner>/<repo>#<number>`, in the watch's project, and tells it what changed. What the thread does then is in the `upstream` skill.
+A workspace lists the outside issues and pull requests it raised in `/workflows/local/upstream-watches.yml`. Every 15 minutes `standard-upstream-watch` runs `upstream-watch poll`. For each item that changed, `upstream-watch-handle` sends the item's link and a summary of what changed to T3. By default, it opens or reuses a thread titled `Upstream: <owner>/<repo>#<number>` in the watch's project. The `upstream` skill supplies the default handling instructions.
 
 | Part | Where | What it does |
 | --- | --- | --- |
-| `upstream-watch` | `bin/` | `add`, `remove`, `list`, `check`, `poll [--dry-run]` |
+| `upstream-watch` | `bin/` | `add`, `update`, `remove`, `list`, `check`, `poll [--dry-run]` |
 | `standard-upstream-watch` | `standard/` | The 15-minute schedule; notifies when a poll fails |
 | `upstream-watch-handle` | `sub-dags/` | `t3-thread-start` and `t3-thread-wait` for one item; notifies when the thread fails |
 
@@ -18,7 +18,7 @@ A workspace lists the outside issues and pull requests it raised in `/workflows/
 Right after posting, from the project that raised it:
 
 ```sh
-upstream-watch add <issue, pull request or comment URL> --project <absolute project path> [--operator <github login>] [--note <text>]
+upstream-watch add <url> --project <absolute-project-path> [--operator <github-login>] [--note <text>] [--thread-id <id>] [--prompt <text>]
 ```
 
 Then commit `/workflows/local/upstream-watches.yml` to the workspace branch. `--operator` is the GitHub account that posted. It defaults to `$UPSTREAM_WATCH_OPERATOR`, then to the login of `gh --as-user`. A comment URL watches the issue it is on. `add` records everything already on the item as seen, so only what comes after starts a thread. Repositories in our own organisations are refused: the workspace's `org`, and on a fork its `upstream_org`, from `/etc/workspace/config.yml`, or `$ORG` when there is no config.
@@ -26,10 +26,24 @@ Then commit `/workflows/local/upstream-watches.yml` to the workspace branch. `--
 | Field | Meaning |
 | --- | --- |
 | `url` | The issue or pull request |
-| `project` | Where the thread opens |
+| `project` | The project used to find or open the thread when `thread_id` is absent |
 | `operator` | The GitHub login that posted for us. Its own activity is never a change |
 | `added` | The date of `add` |
 | `note` | Optional, for people |
+| `thread_id` | Optional ID of an open T3 thread in this workspace. A run fails and alerts if the thread is missing, archived or settled. See [Recover a failed destination](#recover-a-failed-destination). |
+| `prompt` | Optional handling instructions sent after the item link and event summary. Replaces the default instructions. Use a YAML block scalar for multiline text. |
+
+## Update delivery for an existing watch
+
+Copy the ID of the T3 thread that already has the context and pass it with the instructions for future events.
+
+```sh
+upstream-watch update "$url" --thread-id "$thread_id" --prompt 'Use the standing instructions in this thread to handle this update.'
+upstream-watch check
+upstream-watch list
+```
+
+Set `url` to the watched issue, pull request or comment URL and `thread_id` to the destination thread ID. Omit a flag to keep its value. Pass `--thread-id ''` to return to project and title routing or `--prompt ''` to restore the default handling instructions. Commit the updated watch list to the workspace branch. The update preserves the watch's seen events and applies to new batches. Batches already saved for delivery keep the settings they were created with.
 
 ## What counts as a change
 
@@ -57,12 +71,28 @@ Requests use an installation token from `gh vault-agent-app-token`, minted for `
 | Check the list | `upstream-watch check` |
 | See what a poll would start | `upstream-watch poll --dry-run` |
 | Read what a watch has seen | `~/.local/state/upstream-watch/<owner>_<repo>_<number>.json` |
-| Retry a failed thread | `dagu retry --config /etc/dagu/config.yml --run-id <uw-...> upstream-watch-handle` |
+| Retry a failed thread with the same run parameters | `dagu retry --config /etc/dagu/config.yml --run-id <uw-...> upstream-watch-handle` |
 
 - A run's changes are saved as `pending` before Dagu is asked to start it. Every poll starts `pending` again under the same run ID until Dagu has it, so a failed enqueue or a crash between the two neither loses the run nor starts it twice. A new failure fails the poll and notifies. The same failure again is only logged, and `list` shows it.
 - A watch whose state is lost, such as after a container rebuild, records what is on the item when it is next polled, and changes since the last poll are missed. Look at the item by hand when that happens.
 - The run ID is fixed by the item and its set of changes, so two polls never start the same run twice.
 
+### Recover a failed destination
+
+If the handler reports that the destination thread is missing or closed, update the watch to route future changes to an open thread. The failed batch is already marked seen. To deliver it, start a fresh handler run using the original batch and the corrected `THREAD_ID`. A retry uses the original run's destination.
+
+Run `dagu config --config /etc/dagu/config.yml` to find the `DAG runs` directory. Set `status_file` to the `status.jsonl` file in the failed attempt under `upstream-watch-handle/dag-runs`, matching the run ID from the alert. Set `thread_id` to the corrected ID, or an empty string to use the project's generated title. Run this only for a batch the launcher failed to deliver.
+
+```sh
+params=$(jq -ecs --arg id "$thread_id" '
+  last.paramsList
+  | map(split("=") | {key: .[0], value: (.[1:] | join("="))})
+  | from_entries | .THREAD_ID = $id
+' "$status_file") &&
+  printf '%s\n' "$params" | dagu start --config /etc/dagu/config.yml --params-stdin \
+    /workflows/main/sub-dags/upstream-watch-handle.yml
+```
+
 ## Tests
 
-`tests/upstream-watch/watch.py` runs `upstream-watch` against a fake GitHub API on localhost, with Dagu stubbed. It covers each kind of change, each request changing on its own, the commenter filter and quotes, own activity and pushes, unsafe text, a repeat poll with no change, an edit back to an earlier text, more than 30 changes, including a push and an edit, a change on a later timeline page and one that starts a new page, failed enqueues and a crash after Dagu accepts a run, the daily poll of closed items, a watch ending and an item reopening, and pull request reviews, checks, statuses and conflicts. `UPSTREAM_WATCH_BIN` runs the tests against another copy of the script. Each case works in a folder under one `/tmp/uw-*` folder, which is removed when the run ends, pass or fail. `UPSTREAM_WATCH_KEEP_TMP=1` keeps it for debugging and prints its path.
+`tests/upstream-watch/watch.py` runs `upstream-watch` against a fake GitHub API on localhost. It covers change detection, filtering, batching, enqueue recovery and the lifecycle of a watch. It also runs the Dagu delivery workflow with T3 stubbed to check that the first event opens a thread, later events reach the same thread, and explicit routing delivers the custom prompt with the item link and summary. `UPSTREAM_WATCH_BIN` selects another copy of the watcher. `UPSTREAM_WATCH_KEEP_TMP=1` keeps the test folder and prints its path.

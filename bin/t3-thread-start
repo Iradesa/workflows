@@ -219,6 +219,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch", default="", help="Branch name for a new worktree.")
     p.add_argument("--thread-id", default="", help="Existing thread ID to reuse if open.")
     p.add_argument(
+        "--no-thread-id-fallback",
+        action="store_true",
+        help="Fail if the supplied thread ID cannot be reused.",
+    )
+    p.add_argument(
         "--reuse-by-title",
         dest="reuse_by_title",
         action="store_true",
@@ -238,6 +243,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--send-if-exists",
         default="",
         help="Optional message to send when reusing an existing open thread.",
+    )
+    p.add_argument(
+        "--send-message-if-exists",
+        action="store_true",
+        help="Send the launch prompt when reusing an existing open thread.",
     )
     p.add_argument(
         "--retry-failed-turn",
@@ -305,20 +315,23 @@ def main(argv: list[str]) -> int:
             else:
                 existing_thread = dict(existing_thread, status="running")
             reused_by = f"{reused_by}:retried"
-        elif args.send_if_exists:
-            send_message(existing_thread["threadId"], args.send_if_exists, env=env, timeout=args.timeout)
+        elif args.send_if_exists or args.send_message_if_exists:
+            send_message(existing_thread["threadId"], args.send_if_exists or prompt, env=env, timeout=args.timeout)
         emit_result(existing_thread, created=False, reused_by=reused_by, as_json=args.as_json)
         return 0
 
     # 1. Explicit stored thread ID reuse.
     if args.thread_id:
-        existing = show_thread(args.thread_id, env=env, timeout=args.timeout)
-        if existing and is_thread_open(existing):
-            try:
+        try:
+            existing = show_thread(args.thread_id, env=env, timeout=args.timeout)
+            if existing and is_thread_open(existing):
                 return handle_reused(existing, "id")
-            except (subprocess.TimeoutExpired, RuntimeError) as exc:
-                print(f"t3-thread-start: {exc}", file=sys.stderr)
-                return 1
+        except (subprocess.TimeoutExpired, RuntimeError) as exc:
+            print(f"t3-thread-start: {exc}", file=sys.stderr)
+            return 1
+        if args.no_thread_id_fallback:
+            print(f"t3-thread-start: thread {args.thread_id} is missing or closed", file=sys.stderr)
+            return 1
 
     # 2. Title-based reuse before creating.
     if args.reuse_by_title:

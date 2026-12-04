@@ -303,15 +303,17 @@ per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-
 Issues and pull requests we raise in repositories outside Wyrd Company are listed
 in `/workflows/local/upstream-watches.yml`. The standard workflow
 `standard-upstream-watch` polls them every 15 minutes, and closed ones once a day.
-For each item that changed, it starts `upstream-watch-handle`, which opens or
-reuses one T3 thread per item in the project that raised it. Add a watch with
+For each item that changed, `upstream-watch-handle` sends the item link and
+summary to T3. It uses the configured thread ID when supplied and otherwise
+opens or reuses a thread in the watch's project. Add a watch with
 `upstream-watch add <url> --project <path>` right after posting.
-[skills/upstream-watch](skills/upstream-watch/SKILL.md) covers what counts as a
-change, when a watch ends, and troubleshooting. The procedure for raising and
-answering outside issues is the `upstream` skill in the skills repository.
+[skills/upstream-watch](skills/upstream-watch/SKILL.md) covers how to update a
+watch's destination or handling prompt, what counts as a change and when a watch
+ends. The procedure for raising and answering outside issues is the `upstream`
+skill in the skills repository.
 
-Tests: `tests/upstream-watch/watch.py` runs `upstream-watch` against a fake
-GitHub API with `dagu` stubbed.
+Run `tests/upstream-watch/watch.py` to exercise a fake GitHub API and the Dagu
+delivery workflow with T3 stubbed.
 
 ## Memory push
 

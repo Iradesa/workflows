@@ -11,12 +11,15 @@ params:
   - PROJECT: ""
   - TITLE: ""
   - MESSAGE: ""
+  - MESSAGE_B64: ""  # Base64 replaces MESSAGE when passing literal text through Dagu
+  - SEND_MESSAGE_IF_EXISTS: "false"
   - PROVIDER: ""
   - MODEL: ""
   - OPTIONS: ""
   - WORKTREE: ""
   - BRANCH: ""
   - THREAD_ID: ""
+  - THREAD_ID_FALLBACK: "true"
   - BANNER: ""
 
 timeout_sec: 120
@@ -25,7 +28,7 @@ steps:
   - name: start
     output: RESULT
     run: |
-      set -eu
+      set -euo pipefail
       args=(--project "${PROJECT}" --title "${TITLE}")
       [ -n "${PROVIDER:-}" ] && args+=(--provider "${PROVIDER}")
       [ -n "${MODEL:-}" ] && args+=(--model "${MODEL}")
@@ -38,8 +41,14 @@ steps:
       [ -n "${WORKTREE:-}" ] && args+=(--worktree "${WORKTREE}")
       [ -n "${BRANCH:-}" ] && args+=(--branch "${BRANCH}")
       [ -n "${THREAD_ID:-}" ] && args+=(--thread-id "${THREAD_ID}")
+      [ "${THREAD_ID_FALLBACK:-}" = false ] && args+=(--no-thread-id-fallback)
+      [ "${SEND_MESSAGE_IF_EXISTS:-}" = true ] && args+=(--send-message-if-exists)
       [ -n "${BANNER:-}" ] && args+=(--banner "${BANNER}")
-      printf '%s' "${MESSAGE}" | t3-thread-start "${args[@]}" --message -
+      if [ -n "${MESSAGE_B64:-}" ]; then
+        printf '%s' "${MESSAGE_B64}" | base64 --decode | t3-thread-start "${args[@]}" --message -
+      else
+        printf '%s' "${MESSAGE}" | t3-thread-start "${args[@]}" --message -
+      fi
   - name: thread_id
     depends: [start]
     output: THREAD_ID

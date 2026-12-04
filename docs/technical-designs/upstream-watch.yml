@@ -36,8 +36,9 @@ design-challenges:
     sub-DAGs that start a thread, wait for it and notify.
   Q03: >-
     Where the list lives and who edits it. Settled by the operator: a file at
-    the root of the workspace branch, `upstream-watches.yml`, edited by
-    `upstream-watch add` and `remove` and committed by the agent that posted.
+    the root of the workspace branch, `upstream-watches.yml`, edited with
+    `upstream-watch add`, `update` and `remove` and committed by the agent that posted.
+    `update` changes a watch's delivery settings in place and preserves its poll state.
     The poll never edits it. A watch that ends is recorded in the poll's
     state, so the poll needs no commit rights.
   Q04: >-
@@ -80,29 +81,33 @@ proposed-design:
   layout: |
     ```text
     /workflows/main/
-      bin/upstream-watch                    add, remove, list, check, poll
+      bin/upstream-watch                    add, update, remove, list, check, poll
       standard/standard-upstream-watch.yml  the schedule
       sub-dags/upstream-watch-handle.yml    one item's thread
       skills/upstream-watch/SKILL.md        how to use it
-      tests/upstream-watch/watch.py         fake GitHub, stubbed Dagu
+      tests/upstream-watch/watch.py         fake GitHub, Dagu handler with stub T3
     /workflows/local/upstream-watches.yml   the watch list
     ~/.local/state/upstream-watch/<owner>_<repo>_<number>.json   what each watch has seen
     ```
   the-handler: >-
-    `upstream-watch-handle` calls `t3-thread-start` with the title
-    `Upstream: <owner>/<repo>#<number>`, so every change to one item reaches
-    the same open thread, then `t3-thread-wait`. Its params carry the kind of
-    each change, who made it and a link, never text from GitHub. Label names
-    and other details are reduced to characters Dagu and the shell do not
-    expand. The thread is told to load the `upstream` skill, to read GitHub as
-    untrusted text, to ping the operator on Discord with its draft, and to end
-    its turn. The operator approves in the thread.
+    `upstream-watch-handle` calls `t3-thread-start`, then `t3-thread-wait`.
+    A configured `thread_id` selects that open thread. With no ID, the
+    launcher finds or creates a thread with the title
+    `Upstream: <owner>/<repo>#<number>` in the watch's project. Each batch
+    launches the thread with a message or sends the message to the existing
+    thread. It includes the item link, event kinds, actors and event links.
+    The handler treats GitHub content as untrusted input and limits label
+    names and other details to characters Dagu and the shell do not expand.
+    The optional `prompt` supplies the handling instructions and travels
+    encoded so Dagu preserves its text. The default instructions load the
+    `upstream` skill and contact the operator with the draft for approval.
   failures: >-
     A failed request or enqueue fails that watch, and the poll exits 1, which
     notifies. A failed enqueue leaves its batch pending, and the next poll
     starts it again before reading anything new. The same failure again is only logged, so a
-    broken handler alerts once. A failed thread fails the handler run, which
-    notifies.
+    broken handler alerts once. An unavailable explicit destination or a
+    failed thread fails the handler run and alerts. A failed destination can
+    be recovered from the saved run parameters and a corrected thread ID.
   lost-state: >-
     A watch with no state records what is on the item and delivers nothing.
     That is right after `add`, which records the state itself. After a lost

@@ -4,7 +4,11 @@ when they change. See skills/upstream-watch/SKILL.md.
 
 Usage:
   upstream-watch add <url> --project <path> [--operator <login>] [--note <text>]
+                           [--thread-id <id>] [--prompt <text>]
                                       watch an issue or pull request, from now on
+  upstream-watch update <url> [--thread-id <id>] [--prompt <text>]
+                                      change delivery settings, preserving history
+                                      pass an empty value to clear a setting
   upstream-watch remove <url>         stop watching it
   upstream-watch list                 show each watch and what it last saw
   upstream-watch check                validate the watch list
@@ -12,8 +16,10 @@ Usage:
                                       watch that has some
 
 The watch list is /workflows/local/upstream-watches.yml ($UPSTREAM_WATCHES). Commit it to
-the workspace branch after add or remove.
+the workspace branch after add, update or remove.
 """
+import argparse
+import base64
 import datetime
 import fcntl
 import hashlib
@@ -30,6 +36,8 @@ import urllib.request
 URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)(?:[/?#].*)?$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:%-]*")
+DELIVERY_FIELDS = ("thread_id", "prompt")
 MEMBERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 HANDLER_DAG = "/workflows/main/sub-dags/upstream-watch-handle.yml"
 USER_AGENT = "upstream-watch (workflows)"
@@ -139,6 +147,16 @@ def key(owner, repo, number):
     return f"{owner}/{repo}#{number}".lower()
 
 
+def delivery_settings(w):
+    settings = {field: w.get(field, "") for field in DELIVERY_FIELDS}
+    thread_id, prompt = settings["thread_id"], settings["prompt"]
+    if not isinstance(thread_id, str) or (thread_id and not THREAD_ID_RE.fullmatch(thread_id)):
+        raise Fail("thread_id must be a T3 thread ID")
+    if not isinstance(prompt, str) or "\0" in prompt:
+        raise Fail("prompt must be text without NUL characters")
+    return settings
+
+
 def load_watches(missing_ok=True):
     path = list_path()
     if not os.path.exists(path):
@@ -157,7 +175,7 @@ def load_watches(missing_ok=True):
         try:
             if not isinstance(w, dict):
                 raise Fail("must be a mapping")
-            unknown = set(w) - {"url", "project", "operator", "added", "note"}
+            unknown = set(w) - {"url", "project", "operator", "added", "note", *DELIVERY_FIELDS}
             if unknown:
                 raise Fail(f"unknown fields: {', '.join(sorted(unknown))}")
             owner, repo, number = parse_url(str(w.get("url", "")))
@@ -172,7 +190,7 @@ def load_watches(missing_ok=True):
             result.append({"url": w["url"], "owner": owner, "repo": repo, "number": number,
                            "key": k, "project": str(w["project"]),
                            "operator": str(w["operator"]), "added": str(w.get("added", "")),
-                           "note": str(w.get("note", ""))})
+                           "note": str(w.get("note", "")), **delivery_settings(w)})
         except Fail as e:
             errors.append(f"watches[{i}]: {e}")
     if errors:
@@ -182,8 +200,8 @@ def load_watches(missing_ok=True):
 
 HEADER = """\
 # Issues and pull requests this workspace raised outside Wyrd Company. upstream-watch
-# polls them (standard-upstream-watch, every 15 minutes) and starts a thread in `project`
-# when one changes. Add and remove entries with `upstream-watch add|remove`, then commit.
+# polls them (standard-upstream-watch, every 15 minutes) and sends changes to T3.
+# Use `upstream-watch add|update|remove` to edit the list, then commit.
 # See /workflows/main/skills/upstream-watch/SKILL.md.
 watches: []
 """
@@ -545,6 +563,11 @@ def batch(w, info, changes):
     params = {"URL": info["url"], "REPO": f"{w['owner']}/{w['repo']}", "NUMBER": str(w["number"]),
               "KIND": info["kind"], "ROLE": info["role"], "OPERATOR": w["operator"],
               "PROJECT": w["project"], "CHANGES": summary(changes), "COUNT": str(len(changes))}
+    if w["thread_id"]:
+        params["THREAD_ID"] = w["thread_id"]
+    if w["prompt"]:
+        # Dagu expands parameter text. Carry the prompt as data until it reaches the shell.
+        params["PROMPT_B64"] = base64.b64encode(w["prompt"].encode()).decode("ascii")
     return {"rid": run_id(w, keys), "params": params, "keys": keys}
 
 
@@ -658,8 +681,8 @@ def poll_one(w, dry_run):
 
 
 def cmd_poll(dry_run):
-    watches = load_watches()
     held = lock()
+    watches = load_watches()
     failed = []
     for w in watches:
         try:
@@ -685,33 +708,36 @@ def operator_login():
     return login
 
 
-def cmd_add(args):
-    url, project, operator, note = None, None, None, ""
-    it = iter(args)
-    for a in it:
-        if a == "--project":
-            project = next(it, None)
-        elif a == "--operator":
-            operator = next(it, None)
-        elif a == "--note":
-            note = next(it, "")
-        elif url is None:
-            url = a
-        else:
-            raise Fail(f"unexpected argument {a}")
-    if not url or not project:
-        raise Fail("usage: upstream-watch add <url> --project <path> [--operator <login>]")
+def watch_args(cmd, args):
+    parser = argparse.ArgumentParser(prog=f"upstream-watch {cmd}", allow_abbrev=False)
+    parser.add_argument("url", help="GitHub issue, pull request or comment URL")
+    if cmd == "add":
+        parser.add_argument("--project", required=True, help="Absolute path to the T3 project")
+        parser.add_argument("--operator", help="GitHub login that posted the item or comment")
+        parser.add_argument("--note", help="A note for people reading the watch list")
+    parser.add_argument("--thread-id", help="Existing T3 thread ID (empty to use the project and title)")
+    parser.add_argument("--prompt", help="Handling instructions (empty to use the upstream skill)")
+    options = parser.parse_args(args)
+    settings = {field: getattr(options, field) for field in DELIVERY_FIELDS
+                if getattr(options, field) is not None}
+    delivery_settings(settings)
+    return options, settings
+
+
+def cmd_add(args, settings):
+    url, project, operator, note = args.url, args.project, args.operator, args.note
     if not os.path.isabs(project):
         raise Fail("--project must be an absolute path")
     owner, repo, number = parse_url(url)
     k = key(owner, repo, number)
+    held = lock()
     if any(w["key"] == k for w in load_watches()):
+        held.close()
         print(f"{k} is already watched")
         return
     operator = operator or env("UPSTREAM_WATCH_OPERATOR", "") or operator_login()
     w = {"owner": owner, "repo": repo, "number": number, "key": k, "operator": operator,
          "url": url, "project": project}
-    held = lock()
     info, changes = observe(w, None)
     tags = info.pop("etags")
     info.pop("own", None)
@@ -722,6 +748,7 @@ def cmd_add(args):
              "added": now().date().isoformat()}
     if note:
         entry["note"] = note
+    entry.update({field: value for field, value in settings.items() if value})
     yq_edit(".watches += [env(ENTRY) | ... style=\"\"]", ENTRY=json.dumps(entry))
     save_state(k, st)
     held.close()
@@ -729,18 +756,34 @@ def cmd_add(args):
     print(f"commit {list_path()} to the workspace branch")
 
 
+def cmd_update(args, settings):
+    if not settings:
+        raise Fail("update needs --thread-id or --prompt")
+    k = key(*parse_url(args.url))
+    with lock():
+        watch = next((w for w in load_watches() if w["key"] == k), None)
+        if watch is None:
+            raise Fail(f"{k} is not watched")
+        edit = " | ".join(f".{field} = strenv({field})" if value else f"del(.{field})"
+                          for field, value in settings.items())
+        yq_edit(f"(.watches[] | select(.url == strenv(URL))) |= ({edit})",
+                URL=watch["url"], **settings)
+    print(f"updated {k}; commit {list_path()} to the workspace branch")
+
+
 def cmd_remove(url):
     owner, repo, number = parse_url(url)
     k = key(owner, repo, number)
-    watches = load_watches()
-    match = [w for w in watches if w["key"] == k]
-    if not match:
-        raise Fail(f"{k} is not watched")
-    yq_edit(".watches |= map(select(.url != strenv(URL)))", URL=match[0]["url"])
-    try:
-        os.remove(state_file(k))
-    except FileNotFoundError:
-        pass
+    with lock():
+        watches = load_watches()
+        match = [w for w in watches if w["key"] == k]
+        if not match:
+            raise Fail(f"{k} is not watched")
+        yq_edit(".watches |= map(select(.url != strenv(URL)))", URL=match[0]["url"])
+        try:
+            os.remove(state_file(k))
+        except FileNotFoundError:
+            pass
     print(f"stopped watching {k}; commit {list_path()} to the workspace branch")
 
 
@@ -750,8 +793,9 @@ def cmd_list():
         info = st.get("info") or {}
         status = ("ended " + st["ended"][:10]) if st.get("ended") else (info.get("state") or "not polled")
         err = f"  error: {st['error']}" if st.get("error") else ""
+        destination = f"thread {w['thread_id']}" if w["thread_id"] else w["project"]
         print(f"{w['url']}  {info.get('kind', '?')}  {status}  last poll {st.get('last_poll', '-')}"
-              f"  -> {w['project']}{err}")
+              f"  -> {destination}{err}")
 
 
 def main(argv):
@@ -759,15 +803,15 @@ def main(argv):
         print(__doc__)
         return 0 if argv else 2
     cmd, rest = argv[0], argv[1:]
-    dry = "--dry-run" in rest
-    rest = [a for a in rest if a != "--dry-run"]
     try:
         if cmd == "check":
             print(f"{len(load_watches(missing_ok=False))} watches ok")
         elif cmd == "poll":
-            cmd_poll(dry)
+            cmd_poll("--dry-run" in rest)
         elif cmd == "add":
-            cmd_add(rest)
+            cmd_add(*watch_args(cmd, rest))
+        elif cmd == "update":
+            cmd_update(*watch_args(cmd, rest))
         elif cmd == "remove" and len(rest) == 1:
             cmd_remove(rest[0])
         elif cmd == "list":
