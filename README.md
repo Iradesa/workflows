@@ -333,8 +333,4 @@ store failed.
 nightly at 00:30 UTC.
 [skills/memory-push](skills/memory-push/SKILL.md) has the details.
 
-Test: `tests/memory-push/push.sh` builds temporary repositories (a remote, the bare
-clone with worktrees, the vault) and covers up to date, ahead, behind with a
-rebase, a conflict, no upstream, a detached HEAD, uncommitted files, a file that
-collides with an incoming change, a refused push, a failed fetch and the dry run,
-with git wrapped to prove nothing is forced.
+`tests/memory-push/push.sh` exercises synchronization, skipped stores, conflicts, uncommitted files, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs in temporary repositories. It wraps Git to verify that pushes are never forced.

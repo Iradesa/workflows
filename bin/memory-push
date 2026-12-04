@@ -20,7 +20,8 @@
 #     onto it. Notes are separate files, so conflicts are rare. The rebase runs in
 #     a throwaway worktree, so a conflict leaves the store exactly as it was.
 #   - Commits ahead of the upstream are pushed. Never forced: a push the remote
-#     refuses is a failure.
+#     refuses is a failure unless every push destination already has the intended
+#     commit at the branch tip.
 #   - Uncommitted and staged files are never committed or stashed. Other threads
 #     stage notes mid-write. They are counted in the store's line. A store that
 #     needs a rebase moves to the new tip without touching them, and fails
@@ -35,7 +36,7 @@
 # HTTPS (GIT_OPERATOR=automation, and the credential helper rewrites the
 # stores' git@github.com: remote), which is what the pushes and rebase commits use.
 #
-# MEMORY_PUSH_GIT_TIMEOUT (seconds, default 120) bounds each fetch and push.
+# MEMORY_PUSH_GIT_TIMEOUT (seconds, default 120) bounds each network command.
 # MEMORY_PUSH_LOCK names the lock file that keeps two runs from overlapping.
 set -uo pipefail
 
@@ -128,6 +129,18 @@ net() {
     net_out=$(timeout "$net_timeout" git -C "$store" "$@" 2>&1 </dev/null) || rc=$?
     [ "$rc" -ne 124 ] || net_out="timed out after ${net_timeout}s"
     return "$rc"
+}
+
+# A concurrent writer may have published the same commit during our push.
+# Verify the push URLs, which can differ from the fetch URL, and the exact ref.
+push_already_present() {
+    local urls url
+    urls=$(git -C "$store" remote get-url --push --all "$remote" 2>/dev/null) || return 1
+    [ -n "$urls" ] || return 1
+    while IFS= read -r url; do
+        net ls-remote --exit-code --refs -- "$url" "$merge" || return 1
+        grep -Fxq -- "$tip"$'\t'"$merge" <<<"$net_out" || return 1
+    done <<<"$urls"
 }
 
 # Count what is uncommitted, without touching it
@@ -286,8 +299,13 @@ process_store() {
         elif net push --quiet "$remote" "$tip:$merge"; then
             pushed_note="pushed $ahead commit(s)"
         else
-            fail "${rebased_note:+$rebased_note, }push to $remote failed: $(first_line "$net_out")"
-            return
+            err=$net_out
+            if push_already_present; then
+                pushed_note="intended commit already on $remote"
+            else
+                fail "${rebased_note:+$rebased_note, }push to $remote failed: $(first_line "$err")"
+                return
+            fi
         fi
     fi
     result=ok

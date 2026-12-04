@@ -28,8 +28,11 @@ Stores are found on every run, never listed: the vault clone (`$VAULT_PATH`, els
 | A rebase conflict | Aborts and leaves the store exactly as it was. The line is `FAILED` and names the files |
 | A merge commit among the commits to replay | The result is compared with a three-way merge of the same commits, because a rebase drops a merge commit's own edits. A difference is `FAILED`, store unchanged: rebase or merge it by hand. Linear commits are not compared |
 | A commit made in the store while the run was updating it | `FAILED` and nothing pushed. The commit stays on the branch and incoming files may show as staged: nothing is rolled back, because a rollback races the same writers and can stage the deletion of a note just fetched. The next run replays the commit onto the upstream. If a writer's commit captured a staged incoming file that the upstream has since edited, that retry conflicts and needs a hand |
-| A push the remote refuses, a fetch that fails or hangs | `FAILED` with git's reason. Each network call is bounded (`MEMORY_PUSH_GIT_TIMEOUT`, 120 seconds) |
+| A push that fails | Checks the branch at each push destination. If every tip matches the intended commit, reports `ok` with `intended commit already on <remote>`. Otherwise, reports `FAILED` with the original Git error |
+| A fetch that fails or hangs | `FAILED` with Git's reason |
 | Staged, modified or untracked files | Leaves them alone and counts them in the store's line |
+
+Each network call is bounded by `MEMORY_PUSH_GIT_TIMEOUT` (120 seconds by default).
 
 Why it is built this way:
 
@@ -44,9 +47,10 @@ One line per store, then a total:
 
 ```
 ok       /workspace/kaizen/memory [kaizen/kaizen] pushed 5 commit(s); 2 uncommitted (2 staged, 0 modified, 0 untracked)
+ok       /home/vscode/mnemonic-vault [main] intended commit already on origin; clean
 skipped  /workspace/workspaces/archive/toolchain-workspaces-memory [handoff/toolchain-workspaces] no upstream; 3 uncommitted (...)
 FAILED   /workspace/workspaces/memory [kaizen/workspaces] rebase onto refs/remotes/origin/kaizen/workspaces conflicts in: .mnemonic/notes/x.md (aborted, store unchanged)
-memory-push: 3 store(s): 1 ok, 1 skipped, 1 failed
+memory-push: 4 store(s): 2 ok, 1 skipped, 1 failed
 ```
 
 | To | Do |
@@ -60,4 +64,4 @@ memory-push: 3 store(s): 1 ok, 1 skipped, 1 failed
 
 Unattended it runs as `wyrd-automation[bot]`: Dagu's base config sets `GIT_OPERATOR=automation`, and the credential helper there turns the stores' `git@github.com:` remote into HTTPS. The bot needs push access to `wyrd-company/memory`. A run that fails on every store with a permission error is that grant missing.
 
-The test is `tests/memory-push/push.sh`: it builds temporary repositories for the remote, the bare clone with worktrees and the vault, and covers up to date, ahead, behind, conflict, no upstream, detached HEAD, uncommitted files, collisions, a refused push, a failed fetch and the dry run.
+The test is `tests/memory-push/push.sh`. It builds temporary repositories for the remote, the bare clone with worktrees and the vault. It covers up to date, ahead, behind, conflict, no upstream, detached HEAD, uncommitted files, collisions, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs.
