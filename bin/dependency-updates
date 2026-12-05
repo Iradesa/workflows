@@ -243,7 +243,8 @@ def message(pr, repo, first):
 def register_operator(thread_id, operator):
     """Register the configured operator for the thread, as the workflow and not the agent:
     an agent never registers a handle it reads in its prompt."""
-    e = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_OPERATOR", "GIT_CONFIG"))}
+    e = {k: v for k, v in os.environ.items()
+         if k not in {"OPERATOR", "GIT_OPERATOR"} and not k.startswith("GIT_CONFIG")}
     e["T3CODE_THREAD_ID"] = thread_id
     tool = env("DEPENDENCY_UPDATES_GIT_OPERATOR", os.path.expanduser("~/.local/bin/git-operator"))
     out = subprocess.run([tool, "set", operator], capture_output=True, text=True, env=e)
@@ -691,7 +692,8 @@ def decide(cfg, url, head, base, base_sha):
 
 def cmd_merge_run(cfg, url, head, base, base_sha):
     """The merge workflow's step, with the automation App's token."""
-    if os.environ.get("GIT_OPERATOR") != "automation":
+    # Match the shim's precedence while older Dagu configurations are still deployed.
+    if env("OPERATOR", env("GIT_OPERATOR", "")) != "automation":
         raise Fail("merge-run runs only in the merge workflow; agents run `merge`")
     run_id = env("DAG_RUN_ID", f"manual-{uuid.uuid4().hex[:8]}")
     try:

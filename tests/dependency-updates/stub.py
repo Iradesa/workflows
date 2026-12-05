@@ -12,7 +12,8 @@ stdin = "" if sys.stdin.isatty() else sys.stdin.read()
 with open(os.environ["DU_LOG"], "a") as log:
     print(json.dumps({"tool": name, "args": args, "stdin": stdin,
                       "repo": os.environ.get("GH_REPO"), "thread": os.environ.get("T3CODE_THREAD_ID"),
-                      "operator_env": os.environ.get("GIT_OPERATOR")}), file=log)
+                      "operator_env": os.environ.get("OPERATOR"),
+                      "legacy_operator_env": os.environ.get("GIT_OPERATOR")}), file=log)
 
 
 def out(value):
@@ -68,7 +69,7 @@ if name == "dagu":
         # Run the merge workflow's step as Dagu would: with the automation identity
         params = json.loads(stdin)
         run_id = args[args.index("--run-id") + 1]
-        env = dict(os.environ, GIT_OPERATOR="automation", DAG_RUN_ID=run_id)
+        env = dict(os.environ, OPERATOR="automation", DAG_RUN_ID=run_id)
         subprocess.run([os.environ["DU_BIN"], "merge-run", params["URL"], params["HEAD"], params["BASE"],
                         params["BASE_SHA"]], env=env)
     sys.exit(0)

@@ -357,9 +357,16 @@ check("a failed enqueue fails the poll", r.returncode == 1 and "queue is down" i
 r = c.run("poll")
 check("the same failure again is only logged", r.returncode == 0)
 check("a failed run is kept to retry", c.state().get("pending"))
+state = c.state()
+pending = state["pending"]
+expected_params = dict(pending["params"])
+pending["params"]["OPERATOR"] = pending["params"].pop("POSTING_LOGIN")
+Path(c.dir, "state", "acme_tool_7.json").write_text(json.dumps(state))
 os.remove(f"{c.dir}/dagu-fail")
 r = c.run("poll")
-check("the next poll delivers it", r.returncode == 0 and len(c.enqueued()) == 1)
+check("the next poll delivers a legacy batch with its original run ID and the posting login",
+      r.returncode == 0 and c.enqueued() == [expected_params] and expected_params["POSTING_LOGIN"] == OP
+      and Path(c.dir, "rids").read_text().splitlines() == [pending["rid"]])
 
 c = Case("interrupted")
 c.add()
@@ -1140,7 +1147,7 @@ stub = scratch / "bin" / "t3"
 shutil.copyfile(Path(__file__).with_name("stub-t3.py"), stub)
 stub.chmod(0o755)
 (scratch / "bin" / "notify-send").symlink_to("/usr/bin/true")
-(scratch / "base.yml").write_text(f"env:\n  - XDG_STATE_HOME: {scratch}/state-home\n")
+(scratch / "base.yml").write_text(f"env:\n  - XDG_STATE_HOME: {scratch}/state-home\n  - OPERATOR: automation\n")
 config = scratch / "config.yml"
 config.write_text(f"skip_examples: true\npaths:\n  dags_dir: {scratch}/dags\n  base_config: {scratch}/base.yml\n")
 threads = scratch / "threads.json"
@@ -1185,7 +1192,7 @@ first = deliver(0)
 d = delivered()
 check("initial event opens a thread with working PR and checks links, changes and default instructions",
       first.returncode == 0 and len(d) == 1 and d[0][:2] == ["start", "generated-thread"]
-      and all(piece in d[0][2] for piece in (url, "issuecomment-2", "Load the `upstream` skill",
+      and all(piece in d[0][2] for piece in (url, "issuecomment-2", "Load the `upstream` skill", f"posted as @{OP}",
                                              f"{url}/checks?sha={c.pull['head']['sha']}")))
 reply(3)
 repeat = deliver(1)

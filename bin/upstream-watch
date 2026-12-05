@@ -906,7 +906,7 @@ def batch(w, info, changes):
     """The run for changes: its ID, its params and the keys it delivers."""
     keys = [c["key"] for c in changes]
     params = {"URL": info["url"], "REPO": f"{w['owner']}/{w['repo']}", "NUMBER": str(w["number"]),
-              "KIND": info["kind"], "ROLE": info["role"], "OPERATOR": w["operator"],
+              "KIND": info["kind"], "ROLE": info["role"], "POSTING_LOGIN": w["operator"],
               "PROJECT": w["project"], "CHANGES": summary(changes), "COUNT": str(len(changes))}
     if w["thread_id"]:
         params["THREAD_ID"] = w["thread_id"]
@@ -918,14 +918,19 @@ def batch(w, info, changes):
 
 def enqueue(w, b, dry_run):
     """Starts b's run. Returns an error, or None once Dagu has the run, now or before."""
+    params = b["params"]
+    if "OPERATOR" in params:
+        # Batches saved before the rename can still be pending. Preserve their login and run ID.
+        params = dict(params)
+        params["POSTING_LOGIN"] = params.pop("OPERATOR")
     if dry_run:
-        print(f"would start {b['rid']}: {json.dumps(b['params'], sort_keys=True)}")
+        print(f"would start {b['rid']}: {json.dumps(params, sort_keys=True)}")
         return None
     cmd = [env("UPSTREAM_WATCH_DAGU", "dagu"), "enqueue", "--config",
            env("UPSTREAM_WATCH_DAGU_CONFIG", "/etc/dagu/config.yml"),
            "--run-id", b["rid"], "--params-stdin", env("UPSTREAM_WATCH_HANDLER", HANDLER_DAG)]
     try:
-        out = subprocess.run(cmd, input=json.dumps(b["params"]), capture_output=True, text=True)
+        out = subprocess.run(cmd, input=json.dumps(params), capture_output=True, text=True)
     except OSError as e:
         return f"cannot run Dagu: {e}"
     text = (out.stdout + out.stderr).strip()

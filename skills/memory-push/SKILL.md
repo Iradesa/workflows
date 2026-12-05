@@ -62,6 +62,6 @@ memory-push: 4 store(s): 2 ok, 1 skipped, 1 failed
 | Fix `uncommitted files collide` | Commit or move the named file in the store, which the thread that is writing it should do. The next run retries |
 | Publish a store that has no upstream | `git push -u origin <branch>` from the store, as its operator. It is a deliberate step: a branch with no upstream may be a handoff nobody wants published |
 
-Unattended it runs as `wyrd-automation[bot]`: Dagu's base config sets `GIT_OPERATOR=automation`, and the credential helper there turns the stores' `git@github.com:` remote into HTTPS. The bot needs push access to `wyrd-company/memory`. A run that fails on every store with a permission error is that grant missing.
+Unattended it runs as `wyrd-automation[bot]`. Dagu's base config sets `OPERATOR=automation`, and the credential helper there turns the stores' `git@github.com:` remote into HTTPS. The bot needs push access to `wyrd-company/memory`. A run that fails on every store with a permission error is that grant missing.
 
 The test is `tests/memory-push/push.sh`. It builds temporary repositories for the remote, the bare clone with worktrees and the vault. It covers up to date, ahead, behind, conflict, no upstream, detached HEAD, uncommitted files, collisions, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs.

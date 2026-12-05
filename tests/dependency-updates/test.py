@@ -99,7 +99,7 @@ p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/fo
 check("event does nothing without a config", p.returncode == 0 and not calls, calls)
 
 # -- handle ------------------------------------------------------------------------------
-p, calls = run(["handle", REPO], BASE)
+p, calls = run(["handle", REPO], BASE, env_extra={"OPERATOR": "automation", "GIT_OPERATOR": "automation"})
 start = tools(calls, "t3-thread-start")
 check("handle reviews the lowest-numbered ready update",
       p.returncode == 0 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), p.stdout + p.stderr)
@@ -111,7 +111,7 @@ check("the reviewer is terra at high effort",
 op = tools(calls, "git-operator")
 check("the workflow registers the configured operator for the thread",
       op and op[0]["args"] == ["set", "someone"] and op[0]["thread"] == "thread-1"
-      and op[0]["operator_env"] is None, op)
+      and op[0]["operator_env"] is None and op[0]["legacy_operator_env"] is None, op)
 check("it waits for the thread", len(tools(calls, "t3-thread-wait")) == 1, calls)
 check("a new thread's title carries its head",
       start and any(a.startswith(f"Renovate: {REPO}#5 at {A[:7]} (") for a in start[0]["args"]), start)
@@ -492,6 +492,13 @@ code, out, calls = merge(ok_fx, base_sha="main")
 check("merge needs the full base commit", code == 1 and not calls, out)
 p, calls = run(["merge-run", URL, A, "main", D], ok_fx)
 check("merge-run refuses outside the merge workflow", p.returncode == 1 and not calls, p.stderr)
+p, calls = run(["merge-run", URL, A, "main", D], ok_fx,
+               env_extra={"OPERATOR": "someone", "GIT_OPERATOR": "automation"})
+check("the current operator takes precedence over the legacy automation selector",
+      p.returncode == 1 and not calls, p.stderr)
+p, calls = run(["merge-run", URL, A, "main", D], ok_fx, env_extra={"GIT_OPERATOR": "automation"})
+check("merge-run still accepts the older Dagu base configuration",
+      p.returncode == 0 and any("PATCH" in c["args"] for c in tools(calls, "gh")), p.stderr)
 
 shutil.rmtree(tmp)
 print(f"\n{len(failures)} failed" if failures else "\nall passed")

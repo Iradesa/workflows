@@ -33,7 +33,7 @@
 # and push. No branch, file or remote changes.
 #
 # Unattended, Dagu's base config makes git run as wyrd-automation[bot] over
-# HTTPS (GIT_OPERATOR=automation, and the credential helper rewrites the
+# HTTPS (OPERATOR=automation, and the credential helper rewrites the
 # stores' git@github.com: remote), which is what the pushes and rebase commits use.
 #
 # MEMORY_PUSH_GIT_TIMEOUT (seconds, default 120) bounds each network command.

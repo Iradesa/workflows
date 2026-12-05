@@ -73,6 +73,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 STRIP_EXACT_ENV = {
+    "OPERATOR",
     "GIT_OPERATOR",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",

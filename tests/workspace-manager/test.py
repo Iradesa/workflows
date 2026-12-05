@@ -14,6 +14,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "bin", "workspace-manager")
 STANDARD = "standards/references/workspace.md"
+REAL_GIT = os.path.join(subprocess.check_output(["git", "--exec-path"], text=True).strip(), "git")
 
 tmp = tempfile.mkdtemp()
 stubs = os.path.join(tmp, "bin")
@@ -26,7 +27,7 @@ failures = []
 
 
 def git(*args):
-    return subprocess.run(["git", "-C", skills, *args], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run([REAL_GIT, "-C", skills, *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def commit(path, text):
@@ -79,7 +80,7 @@ git("init", "-q", "-b", "main")
 first = commit(STANDARD, "# Workspace")
 
 # Never reconciled: one thread reads the whole standard, and the workflow registers the operator
-out, calls = run(["standard"])
+out, calls = run(["standard"], env_extra={"OPERATOR": "automation", "GIT_OPERATOR": "automation"})
 s = starts(calls)
 check("never reconciled: starts one thread", out.returncode == 0 and len(s) == 1, out.stderr)
 check("never reconciled: asks for the whole standard", s and "never been reconciled" in s[0]["stdin"] and first in s[0]["stdin"])
@@ -88,7 +89,8 @@ check("never reconciled: on Sonnet, in the /workspace project",
       and s[0]["args"][s[0]["args"].index("--project") + 1] == "/workspace")
 reg = [c for c in calls if c["tool"] == "git-operator"]
 check("never reconciled: registers the operator for the new thread",
-      reg and reg[0]["args"] == ["set", "someone"] and reg[0]["thread"] == "thread-1", calls)
+      reg and reg[0]["args"] == ["set", "someone"] and reg[0]["thread"] == "thread-1"
+      and reg[0]["operator_env"] is None and reg[0]["legacy_operator_env"] is None, calls)
 check("never reconciled: records the thread and target",
       state().get("thread") == "thread-1" and state().get("target") == first and "launch" not in state(), state())
 

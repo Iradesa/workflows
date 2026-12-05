@@ -10,7 +10,9 @@ fx = json.load(open(os.environ["WM_FIXTURE"]))
 stdin = "" if sys.stdin.isatty() else sys.stdin.read()
 with open(os.environ["WM_LOG"], "a") as log:
     print(json.dumps({"tool": name, "args": args, "stdin": stdin,
-                      "thread": os.environ.get("T3CODE_THREAD_ID")}), file=log)
+                      "thread": os.environ.get("T3CODE_THREAD_ID"),
+                      "operator_env": os.environ.get("OPERATOR"),
+                      "legacy_operator_env": os.environ.get("GIT_OPERATOR")}), file=log)
 
 if name == "t3" and args[:2] == ["thread", "show"]:
     thread = fx.get("threads", {}).get(args[2])
