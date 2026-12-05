@@ -406,6 +406,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="", help="Model slug.")
     p.add_argument(
         "--option",
+        "--op",  # abbreviations main accepted, before --operator and --output-schema
+        "--o",
         action="append",
         default=[],
         help="Model option as id=value (repeatable; requires --provider and --model).",

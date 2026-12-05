@@ -430,6 +430,14 @@ check "after the thread was given to another operator by hand, it is reused as o
 check "and sent to" logged events.log "send thread-0"
 check "with that registration kept" is "$(registered thread-0)" other
 
+# --op and --o still abbreviate --option, as on main (round 6)
+new_case t3-start-option-abbreviations
+for spelling in --op --o; do
+    run t3-thread-start --project /p --title "abbr $spelling" --provider p --model m "$spelling" effort=low --message "Go."
+    check "$spelling works as --option" is "$rc" 0
+    check "and reaches t3 as --option" has "$(cat "$STUB_STATE/start.argv")" "--option effort=low"
+done
+
 new_case t3-start-schema
 printf '{"type": "object", "required": ["status"],\n "properties": {"status": {"type": "string"}}}\n' >"$STUB_STATE/schema.json"
 run bash -c 'cd "$1" && t3-thread-start --project /p --title s --output-schema schema.json --message "Do it."' _ "$STUB_STATE"
