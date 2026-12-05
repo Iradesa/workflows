@@ -1,0 +1,447 @@
+#!/usr/bin/env -S python3 -I
+"""Exercises bin/dependency-updates with gh, Dagu, T3 and git-operator stubbed.
+
+Usage: tests/dependency-updates/test.py
+"""
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+BIN = os.path.join(ROOT, "bin", "dependency-updates")
+REPO = "wyrd-company/example"
+A, B, C, D, E = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40
+OLD = "2000-01-01T00:00:00Z"
+NOW = "2999-01-01T00:00:00Z"
+
+BASE = {
+    "prs": {REPO: [
+        {"number": 7, "headRefOid": B, "url": f"https://github.com/{REPO}/pull/7"},
+        {"number": 5, "headRefOid": A, "url": f"https://github.com/{REPO}/pull/5"},
+    ]},
+    "checks": {A: ["pass", "fail"], B: ["pass"]},
+    "commit_date": OLD,
+    "thread": "thread-1",
+    "pull": {"user": {"login": "renovate[bot]"}, "state": "open", "merged": False,
+             "head": {"sha": A, "repo": {"full_name": REPO}}, "base": {"ref": "main"}},
+    "reviews": [{"user": {"login": "wyrd-codex[bot]"}, "state": "APPROVED", "commit_id": A,
+                 "submitted_at": "2026-01-01T00:00:00Z"}],
+    "compare": "ahead",
+    "patch": "ok",
+    "base_sha": D,
+}
+
+tmp = tempfile.mkdtemp()
+stubs = os.path.join(tmp, "bin")
+os.mkdir(stubs)
+for tool in ("gh", "dagu", "t3", "t3-thread-start", "t3-thread-wait", "git-operator"):
+    os.symlink(os.path.join(HERE, "stub.py"), os.path.join(stubs, tool))
+config = os.path.join(tmp, "config.yml")
+with open(config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}]\n")
+failures = []
+
+
+def run(args, fixture, stdin="", env_extra=None):
+    fx_path, log_path = os.path.join(tmp, "fixture.json"), os.path.join(tmp, "log.jsonl")
+    with open(fx_path, "w") as f:
+        json.dump(fixture, f)
+    open(log_path, "w").close()
+    for name in os.listdir(tmp):  # the stub's call counters start again with each run
+        if name.startswith("log.jsonl."):
+            os.remove(os.path.join(tmp, name))
+    env = {
+        "PATH": f"{stubs}:/usr/bin:/bin", "HOME": tmp, "DU_FIXTURE": fx_path, "DU_LOG": log_path,
+        "DU_BIN": BIN, "DEPENDENCY_UPDATES_CONFIG": config,
+        "DEPENDENCY_UPDATES_STATE": os.path.join(tmp, "state"),
+        "DEPENDENCY_UPDATES_GIT_OPERATOR": os.path.join(stubs, "git-operator"),
+        "DEPENDENCY_UPDATES_YQ": shutil.which("yq"), "DEPENDENCY_UPDATES_POLL": "0.05",
+        "DEPENDENCY_UPDATES_T3": os.path.join(stubs, "t3"), "DEPENDENCY_UPDATES_SLOT_POLL": "0.05",
+        "DEPENDENCY_UPDATES_THREAD_WAIT": "1",
+    }
+    env.update(env_extra or {})
+    p = subprocess.run([BIN, *args], input=stdin, capture_output=True, text=True, env=env)
+    calls = [json.loads(line) for line in open(log_path)]
+    return p, calls
+
+
+def check(name, ok, detail=""):
+    print(f"{'ok  ' if ok else 'FAIL'} {name}")
+    if not ok:
+        failures.append(name)
+        print(f"     {detail}")
+
+
+def tools(calls, name):
+    return [c for c in calls if c["tool"] == name]
+
+
+def saved(number=5, repo=REPO):
+    with open(os.path.join(tmp, "state", "repos", repo.replace("/", "__") + ".json")) as f:
+        return json.load(f).get(str(number), {})
+
+
+# -- event -------------------------------------------------------------------------------
+p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/foo"}))
+check("event queues a listed repository's Renovate branch",
+      p.returncode == 0 and json.loads(tools(calls, "dagu")[0]["stdin"]) == {"REPO": REPO}, p.stderr)
+for label, ev in (("another branch", {"REPO": REPO, "BRANCH": "main"}),
+                  ("an unlisted repository", {"REPO": "wyrd-company/other", "BRANCH": "renovate/foo"})):
+    p, calls = run(["event"], BASE, json.dumps(ev))
+    check(f"event ignores {label}", p.returncode == 0 and not tools(calls, "dagu"), calls)
+p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/foo"}),
+               {"DEPENDENCY_UPDATES_CONFIG": os.path.join(tmp, "missing.yml")})
+check("event does nothing without a config", p.returncode == 0 and not calls, calls)
+
+# -- handle ------------------------------------------------------------------------------
+p, calls = run(["handle", REPO], BASE)
+start = tools(calls, "t3-thread-start")
+check("handle reviews the lowest-numbered ready update",
+      p.returncode == 0 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), p.stdout + p.stderr)
+check("the first message names the skill and the reviewer role",
+      start and "SKILL.md" in start[0]["stdin"] and "You are its reviewer" in start[0]["stdin"], start)
+check("the reviewer is terra at high effort",
+      start and start[0]["args"][start[0]["args"].index("--model") + 1] == "gpt-6.1-terra"
+      and "reasoningEffort=high" in start[0]["args"], start)
+op = tools(calls, "git-operator")
+check("the workflow registers the configured operator for the thread",
+      op and op[0]["args"] == ["set", "someone"] and op[0]["thread"] == "thread-1"
+      and op[0]["operator_env"] is None, op)
+check("it waits for the thread", len(tools(calls, "t3-thread-wait")) == 1, calls)
+check("a new thread's title carries its head",
+      start and any(a.startswith(f"Renovate: {REPO}#5 at {A[:7]} (") for a in start[0]["args"]), start)
+check("a new thread is never found by title",
+      start and "--no-reuse-by-title" in start[0]["args"] and "--thread-id" not in start[0]["args"], start)
+check("it queues the repository again for the other update", len(tools(calls, "dagu")) == 1, calls)
+
+p, calls = run(["handle", REPO], BASE)
+start = tools(calls, "t3-thread-start")
+check("a reviewed head is not reviewed again; the next update is",
+      len(start) == 1 and any(f"{REPO}#7" in a for a in start[0]["args"]) and not tools(calls, "dagu"), start)
+
+moved = copy.deepcopy(BASE)
+moved["prs"][REPO][1]["headRefOid"] = C
+p, calls = run(["handle", REPO], moved)
+start = tools(calls, "t3-thread-start")
+check("a new head messages the saved thread as a new head",
+      len(start) == 1 and "new head" in start[0]["stdin"] and "--send-message-if-exists" in start[0]["args"]
+      and start[0]["args"][start[0]["args"].index("--thread-id") + 1] == "thread-1", start)
+
+p, calls = run(["handle", REPO], moved)
+check("with every head reviewed, nothing starts", "nothing ready" in p.stdout and not tools(calls, "t3-thread-start"), p.stdout)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+pending = copy.deepcopy(BASE)
+pending["checks"][A] = ["pass", "pending"]
+pending["checks"][B] = ["pass"]
+pending["statuses"] = ["failure"]
+p, calls = run(["handle", REPO], pending)
+check("a failed status with no pending one is ready", len(tools(calls, "t3-thread-start")) == 1, p.stdout + p.stderr)
+shutil.rmtree(os.path.join(tmp, "state"))
+pending["statuses"] = ["failure", "pending"]
+p, calls = run(["handle", REPO], pending)
+check("a failed status does not hide a pending one", "nothing ready" in p.stdout, p.stdout + p.stderr)
+pending["checks"][B] = None
+pending["commit_date"] = NOW
+pending["statuses"] = []
+p, calls = run(["handle", REPO], pending)
+check("pending checks, and no checks on a new head, are not ready",
+      "nothing ready" in p.stdout and not tools(calls, "t3-thread-start"), p.stdout + p.stderr)
+pending["commit_date"] = OLD
+p, calls = run(["handle", REPO], pending)
+start = tools(calls, "t3-thread-start")
+check("an old head with no checks is ready: the repository has no CI",
+      len(start) == 1 and any(f"{REPO}#7" in a for a in start[0]["args"]), p.stdout + p.stderr)
+
+p, calls = run(["handle", "wyrd-company/other"], BASE)
+check("handle ignores an unlisted repository", p.returncode == 0 and not calls, calls)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+late = copy.deepcopy(BASE)
+late["wait"] = "timeout"
+p, calls = run(["handle", REPO], late)
+check("a wait that times out fails the run and queues nothing",
+      p.returncode == 1 and len(tools(calls, "t3-thread-start")) == 1 and not tools(calls, "dagu"), p.stderr)
+p, calls = run(["handle", REPO], late)
+check("the next run waits on the open thread again before it starts another",
+      p.returncode == 1 and not tools(calls, "t3-thread-start") and len(tools(calls, "t3-thread-wait")) == 1, calls)
+late["wait"] = "ended"
+p, calls = run(["handle", REPO], late)
+late["wait"] = "ok"
+p2, calls2 = run(["handle", REPO], late)
+start = tools(calls2, "t3-thread-start")
+check("a thread that failed is sent its head again",
+      p.returncode == 1 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), calls2)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+late["wait"] = "timeout"
+p, calls = run(["handle", REPO], late)
+other = copy.deepcopy(BASE)
+other["prs"]["wyrd-company/second"] = [{"number": 1, "headRefOid": C, "url": "https://github.com/wyrd-company/second/pull/1"}]
+other["checks"][C] = ["pass"]
+other["wait"] = "timeout"
+with open(config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}, wyrd-company/second]\n")
+p, calls = run(["handle", "wyrd-company/second"], other)
+check("an open thread in another repository holds back a new review",
+      p.returncode == 1 and not tools(calls, "t3-thread-start"), calls)
+closed = copy.deepcopy(other)
+closed["prs"][REPO] = []
+p, calls = run(["handle", REPO], closed)
+check("closing the pull request does not drop its open thread",
+      p.returncode == 1 and len(tools(calls, "t3-thread-wait")) == 1, calls)
+closed["wait"] = "ok"
+p, calls = run(["handle", "wyrd-company/second"], closed)
+check("once the open thread finishes, the next review starts",
+      p.returncode == 0 and len(tools(calls, "t3-thread-start")) == 1, p.stdout + p.stderr)
+with open(config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}]\n")
+
+shutil.rmtree(os.path.join(tmp, "state"))
+broken = copy.deepcopy(BASE)
+broken["operator_fails"] = True
+p, calls = run(["handle", REPO], broken)
+check("a failed operator registration fails the run without queueing it again",
+      p.returncode == 1 and not tools(calls, "dagu") and not tools(calls, "t3-thread-wait"), p.stderr)
+p, calls = run(["handle", REPO], broken)
+check("and the next run does not message the thread again",
+      p.returncode == 1 and not tools(calls, "t3-thread-start"), calls)
+shutil.rmtree(os.path.join(tmp, "state"))
+
+# -- the review slot --------------------------------------------------------------------
+one = copy.deepcopy(BASE)
+one["prs"][REPO] = one["prs"][REPO][1:]  # #5 at A alone
+
+one["start_fails"] = True
+p, calls = run(["handle", REPO], one)
+title = saved().get("launch", "")
+check("a launch whose answer is lost keeps the slot, with its title recorded",
+      p.returncode == 1 and saved().get("open") and title.startswith(f"Renovate: {REPO}#5 at {A[:7]} ("), saved())
+one["start_fails"] = False
+one["t3_list"] = [{"threadId": "thread-9", "title": title}, {"threadId": "thread-x", "title": title[:-9]}]
+p, calls = run(["handle", REPO], one)
+check("the next run adopts the thread that launch started, and starts no other",
+      p.returncode == 0 and not tools(calls, "t3-thread-start") and saved().get("thread") == "thread-9"
+      and tools(calls, "t3-thread-wait")[0]["args"] == ["thread-9"], p.stdout + p.stderr)
+shutil.rmtree(os.path.join(tmp, "state"))
+one["start_fails"] = True
+p, calls = run(["handle", REPO], one)
+one["start_fails"] = False
+one["t3_list"] = []
+p, calls = run(["handle", REPO], one)
+check("a launch T3 never took is sent again", p.returncode == 0 and len(tools(calls, "t3-thread-start")) == 1, p.stderr)
+one["t3_list"] = [{"threadId": "x", "title": "t"}]
+
+shutil.rmtree(os.path.join(tmp, "state"))
+one["reviews"] = []
+p, calls = run(["handle", REPO], one)
+check("a finished turn with no verdict on the head keeps the slot",
+      p.returncode == 1 and saved().get("open") and len(tools(calls, "t3-thread-wait")) > 1 and "no verdict" in p.stderr,
+      p.stderr)
+one["reviews"] = BASE["reviews"]
+p, calls = run(["handle", REPO], one)
+check("a verdict on the head frees it", p.returncode == 0 and not saved().get("open")
+      and saved().get("head") == A, p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+one["reviews"] = [{"user": {"login": "wyrd-codex[bot]"}, "state": "COMMENTED", "commit_id": A, "body": "",
+                   "submitted_at": "2026-01-01T00:00:00Z"}]
+p, calls = run(["handle", REPO], one)
+check("an inline reply on the head is not a verdict", p.returncode == 1 and saved().get("open"), p.stderr)
+one["reviews"][0]["body"] = "Escalated: the reader failed twice"
+p, calls = run(["handle", REPO], one)
+check("an escalation review on the head frees the slot", p.returncode == 0 and not saved().get("open"), p.stderr)
+one["reviews"] = BASE["reviews"]
+
+shutil.rmtree(os.path.join(tmp, "state"))
+p, calls = run(["handle", REPO], one)
+newhead = copy.deepcopy(one)
+newhead["prs"][REPO][0]["headRefOid"] = C
+newhead["start_fails"] = True
+p, calls = run(["handle", REPO], newhead)
+check("a failed send of a new head keeps the slot, marked as being sent",
+      p.returncode == 1 and saved().get("open") and saved().get("sending") == C and saved().get("prev_head") == A,
+      saved())
+newhead["start_fails"] = False
+newhead["messages"] = [{"role": "user", "text": f"The pull request has a new head, {C}"}]
+p, calls = run(["handle", REPO], newhead)
+check("a send the thread got is waited on, not sent again",
+      p.returncode == 0 and not tools(calls, "t3-thread-start") and "sending" not in saved()
+      and saved().get("head") == C, p.stdout + p.stderr)
+shutil.rmtree(os.path.join(tmp, "state"))
+p, calls = run(["handle", REPO], one)
+newhead["start_fails"] = True
+p, calls = run(["handle", REPO], newhead)
+newhead["start_fails"] = False
+newhead["messages"] = []
+p, calls = run(["handle", REPO], newhead)
+start = tools(calls, "t3-thread-start")
+check("a send the thread did not get is sent again, to the same thread",
+      p.returncode == 0 and len(start) == 1 and start[0]["args"][start[0]["args"].index("--thread-id") + 1] == "thread-1"
+      and C in start[0]["stdin"] and saved().get("head") == C, p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+one["wait"] = "timeout"
+p, calls = run(["handle", REPO], one)
+one["t3_down"] = True
+p, calls = run(["handle", REPO], one)
+check("T3 being down keeps the slot", p.returncode == 1 and saved().get("open"), p.stderr)
+one["t3_down"] = False
+one["gone"] = ["thread-1"]
+one["thread"] = "thread-2"
+one["wait"] = "ok"
+p, calls = run(["handle", REPO], one)
+start = tools(calls, "t3-thread-start")
+check("a thread T3 no longer has frees the slot, and its head goes to a new thread",
+      p.returncode == 0 and len(start) == 1 and "--thread-id" not in start[0]["args"]
+      and "You are its reviewer" in start[0]["stdin"] and saved().get("thread") == "thread-2", p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+one["gone"] = []
+one["thread"] = "thread-1"
+one["wait"] = "timeout"
+p, calls = run(["handle", REPO], one)
+one["settled"] = ["thread-1"]
+p, calls = run(["handle", REPO], one)
+check("settling the thread frees the slot, and keeps its head reviewed",
+      p.returncode == 0 and not tools(calls, "t3-thread-start") and not saved().get("open")
+      and saved().get("head") == A and "thread" not in saved(), p.stdout + p.stderr)
+shutil.rmtree(os.path.join(tmp, "state"))
+
+# -- catch-up ----------------------------------------------------------------------------
+p, calls = run(["catch-up"], BASE)
+check("catch-up queues each listed repository with an open update",
+      p.returncode == 0 and [json.loads(c["stdin"]) for c in tools(calls, "dagu")] == [{"REPO": REPO}], calls)
+
+# -- merge -------------------------------------------------------------------------------
+URL = f"https://github.com/{REPO}/pull/5"
+
+
+def merge(fixture, head=A, base="main", base_sha=D):
+    p, calls = run(["merge", URL, head, base, base_sha], fixture)
+    return p.returncode, p.stdout, calls
+
+
+ok_fx = copy.deepcopy(BASE)
+ok_fx["checks"][A] = ["pass", "skipping"]
+code, out, calls = merge(ok_fx)
+patch = [c for c in tools(calls, "gh") if "PATCH" in c["args"]]
+check("an approved, green update merges by fast-forward",
+      code == 0 and out.startswith("merged") and patch and "force=false" in patch[0]["args"]
+      and patch[0]["args"][3] == f"repos/{REPO}/git/refs/heads/main", out)
+
+cases = [
+    ("a failed check refuses", lambda f: f["checks"].__setitem__(A, ["fail"]), 4, "refused"),
+    ("a pending check refuses", lambda f: f["checks"].__setitem__(A, ["pending"]), 4, "refused"),
+    ("another author refuses", lambda f: f["pull"]["user"].__setitem__("login", "someone"), 4, "refused"),
+    ("a moved head is moved", lambda f: f["pull"]["head"].__setitem__("sha", C), 3, "moved"),
+    ("a moved base is moved", lambda f: f.__setitem__("compare", "diverged"), 3, "moved"),
+    ("a lost fast-forward race is moved", lambda f: f.__setitem__("patch", "notff"), 3, "moved"),
+    ("an approval of another head refuses", lambda f: f["reviews"][0].__setitem__("commit_id", B), 4, "refused"),
+    ("an approval from another identity refuses",
+     lambda f: f["reviews"][0]["user"].__setitem__("login", "wyrd-automation[bot]"), 4, "refused"),
+    ("a later request for changes refuses", lambda f: f["reviews"].append(
+        {"user": {"login": "wyrd-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": A,
+         "submitted_at": "2026-02-01T00:00:00Z"}), 4, "refused"),
+]
+for label, mutate, want_code, want in cases:
+    fx = copy.deepcopy(ok_fx)
+    mutate(fx)
+    code, out, calls = merge(fx)
+    pushed = [c for c in tools(calls, "gh") if "PATCH" in c["args"]]
+    check(label, code == want_code and out.startswith(want)
+          and (not pushed or label.startswith("a lost")), f"{code} {out}")
+
+fx = copy.deepcopy(ok_fx)
+fx["reviews"] = [{"user": {"login": "wyrd-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": C,
+                  "submitted_at": "2026-01-01T00:00:00Z"},
+                 {"user": {"login": "wyrd-claude[bot]"}, "state": "APPROVED", "commit_id": A,
+                  "submitted_at": "2026-01-02T00:00:00Z"}]
+code, out, calls = merge(fx)
+check("a request for changes on an earlier head does not block an approval of this one", code == 0, out)
+
+fx = copy.deepcopy(ok_fx)
+moved_pull = copy.deepcopy(fx["pull"])
+moved_pull["head"]["sha"] = C
+fx["pull_seq"] = [fx["pull"], moved_pull]
+code, out, calls = merge(fx)
+check("a head that moves during the checks is moved, not merged",
+      code == 3 and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], out)
+
+fx = copy.deepcopy(ok_fx)
+fx["checks"][A] = []
+fx["commit_date"] = NOW
+code, out, calls = merge(fx)
+check("a head no check has started on yet is refused", code == 4 and "no check" in out, out)
+fx["commit_date"] = OLD
+code, out, calls = merge(fx)
+check("an old head with no checks merges: the repository has no CI", code == 0, out)
+
+fx = copy.deepcopy(ok_fx)
+code, out, calls = merge(fx)
+checked = [c["args"] for c in tools(calls, "gh") if any("/check-runs" in a for a in c["args"])]
+check("checks are read for the approved commit", checked and any(f"/commits/{A}/" in a for a in checked[0]), checked)
+
+p, calls = run(["merge", f"https://github.com/wyrd-company/other/pull/5", A, "main", D], ok_fx)
+check("an unlisted repository is refused", p.returncode == 4 and "not listed" in p.stdout
+      and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], p.stdout)
+
+fx = copy.deepcopy(ok_fx)
+fx["statuses"] = ["success", "failure"]
+code, out, calls = merge(fx)
+check("a failing commit status refuses", code == 4 and "did not pass" in out, out)
+fx["statuses"], fx["statuses_listed"], fx["status_aggregate"] = ["success"], [], "failure"
+code, out, calls = merge(fx)
+check("a failing aggregate refuses, though no context on the page failed", code == 4 and "did not pass" in out, out)
+fx["statuses"], fx["statuses_listed"], fx["status_aggregate"] = ["failure", "pending"], ["failure", "pending"], "failure"
+code, out, calls = merge(fx)
+check("a pending status refuses, though the aggregate reads failure", code == 4 and "still running" in out, out)
+fx = copy.deepcopy(ok_fx)
+fx["statuses"] = ["success"]
+code, out, calls = merge(fx)
+check("a passing commit status merges", code == 0, out)
+
+fx = copy.deepcopy(ok_fx)
+fx["pull"]["base"]["ref"] = "release"
+code, out, calls = merge(fx)
+check("a base other than the assessed one refuses, though the approval is on the head",
+      code == 4 and "assessed against main" in out and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], out)
+code, out, calls = merge(fx, base="release")
+check("and the base it was assessed against must be the commit's branch too", code == 0, out)
+
+fx = copy.deepcopy(ok_fx)
+fx["base_tip"] = E
+fx["compare_map"] = {f"{D}...{E}": "behind"}
+code, out, calls = merge(fx)
+check("a base rewound from the assessed commit refuses",
+      code == 4 and "does not follow" in out and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], out)
+fx["compare_map"] = {f"{D}...{E}": "ahead", f"{E}...{A}": "ahead"}
+code, out, calls = merge(fx)
+check("a base that moved on within the head merges", code == 0, out)
+fx["compare_map"] = {f"{D}...{E}": "ahead", f"{E}...{A}": "diverged"}
+code, out, calls = merge(fx)
+check("a base that moved on past the head is moved", code == 3, out)
+
+fx = copy.deepcopy(ok_fx)
+retarget = copy.deepcopy(fx["pull"])
+retarget["base"]["ref"] = "release"
+fx["pull_seq"] = [fx["pull"], retarget]
+code, out, calls = merge(fx)
+check("a base retargeted during the checks refuses",
+      code == 4 and "base changed" in out and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], out)
+
+code, out, calls = merge(ok_fx, head="abc")
+check("merge needs a full head", code == 1 and not calls, out)
+code, out, calls = merge(ok_fx, base_sha="main")
+check("merge needs the full base commit", code == 1 and not calls, out)
+p, calls = run(["merge-run", URL, A, "main", D], ok_fx)
+check("merge-run refuses outside the merge workflow", p.returncode == 1 and not calls, p.stderr)
+
+shutil.rmtree(tmp)
+print(f"\n{len(failures)} failed" if failures else "\nall passed")
+sys.exit(1 if failures else 0)

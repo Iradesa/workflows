@@ -1,0 +1,27 @@
+# Reviews the next ready Renovate pull request in one repository: starts or messages its
+# thread, registers the configured git operator for it, and waits for the thread's turn.
+# bin/dependency-updates queues it from Trowel's workflow_run.completed events and the
+# daily catch-up, with REPO. See skills/dependency-updates.
+description: Start or message the review thread for a Renovate pull request
+
+shell: bash
+
+params:
+  - REPO: ""  # owner/name
+
+# One queue for every handle run, which no config gives more than one at a time: one
+# review thread runs at a time, so each repository has one at a time too. Raising its
+# concurrency needs a lock per repository in bin/dependency-updates first.
+queue: dependency-updates
+overlap_policy: all
+
+# The thread may hand the update to a fixer and wait for its review rounds
+timeout_sec: 15000
+
+steps:
+  - name: handle
+    run: dependency-updates handle "$REPO"
+
+handler_on:
+  failure:
+    run: notify-send --title "dependency-updates-handle failed" --priority high --message "The review of a Renovate pull request in ${REPO} did not start or finish (Dagu run ${DAG_RUN_ID}). See the run's log."

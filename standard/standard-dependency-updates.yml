@@ -1,0 +1,21 @@
+# Once a day, queues a review run for each repository listed in
+# /workflows/local/dependency-updates.yml that has an open Renovate pull request: for
+# repositories with no CI, whose updates no workflow_run event announces, and for events
+# that were missed. It also keeps the Trowel snippet for those events current. Without
+# the file it does nothing. See skills/dependency-updates and bin/dependency-updates.
+description: Catch up on Renovate pull requests and keep their Trowel subscription
+
+schedule: "17 6 * * *"
+catchup_window: ""
+timeout_sec: 600
+
+steps:
+  - name: trowel
+    run: dependency-updates trowel
+  - name: catch-up
+    depends: [trowel]
+    run: dependency-updates catch-up
+
+handler_on:
+  failure:
+    run: notify-send --title "dependency-updates failed" --priority high --message "The daily Renovate catch-up in this workspace failed (Dagu run ${DAG_RUN_ID}); updates may wait. See the run's log."

@@ -1,0 +1,715 @@
+#!/usr/bin/env -S python3 -I
+"""Starts a review thread for each Renovate pull request once its checks finish, and
+merges one a reviewer approved. See skills/dependency-updates/SKILL.md.
+
+Usage:
+  dependency-updates event              Trowel: a workflow run finished (JSON on stdin)
+  dependency-updates handle <owner/repo>
+                                        review the next ready Renovate pull request in it
+  dependency-updates catch-up           queue a handle run for each listed repository
+                                        with an open Renovate pull request
+  dependency-updates trowel [--dry-run] write the Trowel snippet, or remove it with no config
+  dependency-updates merge <url> <head> <base> <base-commit>
+                                        an agent: merge an approved update, and wait
+  dependency-updates merge-run <url> <head> <base> <base-commit>
+                                        the merge workflow: check it and fast-forward
+
+The configuration is /workflows/local/dependency-updates.yml ($DEPENDENCY_UPDATES_CONFIG).
+Without it, every command does nothing. Its keys:
+
+  project: /workspace/<project>   # the T3 project the review threads open in
+  operator: <handle>              # the git operator registered for each thread
+  repos: [owner/name, ...]        # the repositories whose updates are reviewed
+
+<base> and <base-commit> are the branch the update was assessed against and the commit
+its diff started from (the merge base). merge exits 0 when merged, 3 when the head or the
+base moved, 4 when refused and 1 when it failed.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+SKILL = "/workflows/main/skills/dependency-updates/SKILL.md"
+HANDLE_DAG = "/workflows/main/sub-dags/dependency-updates-handle.yml"
+MERGE_DAG = "/workflows/main/sub-dags/dependency-updates-merge.yml"
+SNIPPET = "50-dependency-updates.yml"
+RENOVATE = "renovate[bot]"
+BRANCH_PREFIX = "renovate/"
+APPROVERS = ("wyrd-codex[bot]", "wyrd-claude[bot]")
+REVIEWER = ("codex", "gpt-6.1-terra", "reasoningEffort=high")
+NO_CHECKS_GRACE = 3600  # a head with no checks after this long has no CI
+THREAD_WAIT = int(os.environ.get("DEPENDENCY_UPDATES_THREAD_WAIT") or 4 * 3600)
+MERGE_WAIT = 900
+URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)/?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+MERGED, MOVED, REFUSED, FAILED = "merged", "moved", "refused", "failed"
+EXIT = {MERGED: 0, MOVED: 3, REFUSED: 4, FAILED: 1}
+
+
+class Fail(Exception):
+    pass
+
+
+def env(name, default):
+    return os.environ.get(name) or default
+
+
+def tool(var, name, fallback):
+    """Trowel runs the event command with a short PATH, so fall back to where it lives."""
+    return env(var, shutil.which(name) or fallback)
+
+
+def log(msg):
+    print(f"dependency-updates: {msg}", file=sys.stderr)
+
+
+def state_dir(*parts):
+    base = env("DEPENDENCY_UPDATES_STATE", os.path.join(
+        env("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "dependency-updates"))
+    path = os.path.join(base, *parts)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def yq_json(path, expr="."):
+    out = subprocess.run([tool("DEPENDENCY_UPDATES_YQ", "yq", "/home/linuxbrew/.linuxbrew/bin/yq"), "-o=json", expr, path],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"cannot read {path}: {out.stderr.strip()}")
+    return json.loads(out.stdout or "null")
+
+
+def load_config():
+    """The configuration, or None when this workspace has none."""
+    path = env("DEPENDENCY_UPDATES_CONFIG", "/workflows/local/dependency-updates.yml")
+    if not os.path.exists(path):
+        return None
+    cfg = yq_json(path) or {}
+    unknown = set(cfg) - {"project", "operator", "repos"}
+    if unknown:
+        raise Fail(f"{path}: unknown keys {sorted(unknown)}")
+    for key in ("project", "operator"):
+        if not isinstance(cfg.get(key), str) or not cfg[key]:
+            raise Fail(f"{path}: {key} must be set")
+    repos = cfg.get("repos") or []
+    if not isinstance(repos, list) or not all(isinstance(r, str) and REPO_RE.match(r) for r in repos):
+        raise Fail(f"{path}: repos must be a list of owner/name")
+    cfg["repos"] = repos
+    return cfg
+
+
+def gh(args, repo, check=True):
+    """Run gh for a repository: the shim mints a token for its owner."""
+    e = dict(os.environ, GH_REPO=repo, GH_OWNER=repo.split("/")[0])
+    out = subprocess.run([env("DEPENDENCY_UPDATES_GH", "gh"), *args], capture_output=True, text=True, env=e)
+    if check and out.returncode != 0:
+        raise Fail(f"gh {' '.join(args[:3])}: {out.stderr.strip() or out.returncode}")
+    return out
+
+
+def gh_json(args, repo):
+    return json.loads(gh(args, repo).stdout or "null")
+
+
+def enqueue(dag, params, run_id=None):
+    cmd = [tool("DEPENDENCY_UPDATES_DAGU", "dagu", "/usr/local/bin/dagu"), "enqueue", "--config",
+           env("DEPENDENCY_UPDATES_DAGU_CONFIG", "/etc/dagu/config.yml")]
+    if run_id:
+        cmd += ["--run-id", run_id]
+    cmd += ["--params-stdin", dag]
+    out = subprocess.run(cmd, input=json.dumps(params), capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"enqueue {os.path.basename(dag)}: {(out.stdout + out.stderr).strip()}")
+
+
+# -- Readiness ---------------------------------------------------------------------------
+
+def checks(repo, sha):
+    """The bucket (pass, skipping, pending or fail) of each check run and commit status on
+    this commit, or [] with none. By commit, not by pull request: a pull request's checks
+    are its current head's, which may have moved since."""
+    buckets = []
+    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"], repo)
+    for run in (r for page in pages for r in page["check_runs"]):  # the latest run of each check
+        if run["status"] != "completed":
+            buckets.append("pending")
+        elif run["conclusion"] in ("success", "neutral"):
+            buckets.append("pass")
+        elif run["conclusion"] == "skipped":
+            buckets.append("skipping")
+        else:
+            buckets.append("fail")
+    # Each context's latest status, over every page: GitHub's aggregate reads failure as
+    # soon as one context fails, which would hide another still pending
+    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/status?per_page=100"], repo)
+    for status in (s for page in pages for s in page["statuses"]):
+        buckets.append({"success": "pass", "pending": "pending"}.get(status["state"], "fail"))
+    # and the aggregate as a veto, so a context missed on a page still fails the commit
+    if pages and pages[0]["total_count"] and pages[0]["state"] in ("failure", "error"):
+        buckets.append("fail")
+    return buckets
+
+
+def age(repo, sha):
+    date = gh(["api", f"repos/{repo}/commits/{sha}", "--jq", ".commit.committer.date"], repo).stdout.strip()
+    then = datetime.datetime.fromisoformat(date.replace("Z", "+00:00"))
+    return (datetime.datetime.now(datetime.timezone.utc) - then).total_seconds()
+
+
+def ready(repo, pr):
+    """Every check has finished, or the head has had none for long enough to have no CI."""
+    buckets = checks(repo, pr["headRefOid"])
+    if buckets:
+        return "pending" not in buckets
+    return age(repo, pr["headRefOid"]) >= NO_CHECKS_GRACE
+
+
+LIST_LIMIT = 1000
+
+
+def open_updates(repo):
+    prs = gh_json(["pr", "list", "--author", "app/renovate", "--state", "open",
+                   "--json", "number,headRefOid,url", "--limit", str(LIST_LIMIT)], repo)
+    return sorted(prs, key=lambda p: p["number"])
+
+
+def load_state(repo):
+    path = os.path.join(state_dir("repos"), repo.replace("/", "__") + ".json")
+    try:
+        with open(path) as f:
+            return path, json.load(f)
+    except FileNotFoundError:
+        return path, {}
+
+
+def save_state(path, state):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+# -- Commands ----------------------------------------------------------------------------
+
+def cmd_event(cfg):
+    """Trowel's destination for workflow_run.completed: queue a handle run when the run was
+    on a Renovate branch of a listed repository. Most runs are not, so this stays cheap."""
+    try:
+        event = json.load(sys.stdin)
+    except ValueError as e:
+        raise Fail(f"event: not JSON: {e}")
+    repo, branch = event.get("REPO") or "", event.get("BRANCH") or ""
+    if cfg is None or repo not in cfg["repos"] or not branch.startswith(BRANCH_PREFIX):
+        return 0
+    enqueue(HANDLE_DAG, {"REPO": repo})
+    print(f"queued {repo}")
+    return 0
+
+
+def message(pr, repo, first):
+    run = f"{env('DAG_NAME', 'dependency-updates')}/{env('DAG_RUN_ID', 'manual')}"
+    if first:
+        lead = (f"Renovate's pull request {pr['url']} ({repo}#{pr['number']}) has finished its checks "
+                f"at head {pr['headRefOid']}. You are its reviewer.")
+    else:
+        lead = (f"The pull request {pr['url']} has a new head, {pr['headRefOid']}, and its checks have "
+                f"finished. Follow the skill's section on a new head.")
+    return (f"Started by Dagu run {run}. {lead}\n\n"
+            f"Read and follow {SKILL}. This workflow registered your git operator; "
+            f"the merge command is `/workflows/main/bin/dependency-updates merge <url> <head> <base> <base-commit>`.\n")
+
+
+def register_operator(thread_id, operator):
+    """Register the configured operator for the thread, as the workflow and not the agent:
+    an agent never registers a handle it reads in its prompt."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_OPERATOR", "GIT_CONFIG"))}
+    e["T3CODE_THREAD_ID"] = thread_id
+    tool = env("DEPENDENCY_UPDATES_GIT_OPERATOR", os.path.expanduser("~/.local/bin/git-operator"))
+    out = subprocess.run([tool, "set", operator], capture_output=True, text=True, env=e)
+    if out.returncode != 0:
+        raise Fail(f"git operator set for {thread_id}: {(out.stdout + out.stderr).strip()}")
+
+
+GONE = "is no longer available"  # what `t3 thread show` says of a thread T3 does not have
+
+
+def t3_thread(thread_id):
+    """The thread as `t3 thread show` has it, or None when T3 no longer has it. Any other
+    failure, such as T3 being down, is not a loss: it fails the run and keeps the slot."""
+    out = subprocess.run([env("DEPENDENCY_UPDATES_T3", "t3"), "thread", "show", thread_id, "--messages", "0", "--json"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        if GONE in out.stdout + out.stderr:
+            return None
+        raise Fail(f"t3 thread show {thread_id}: {(out.stdout + out.stderr).strip() or out.returncode}")
+    data = json.loads(out.stdout)
+    return data.get("thread", data)
+
+
+def t3_threads_titled(project, title):
+    """Every thread in the project with this exact title."""
+    out = subprocess.run([env("DEPENDENCY_UPDATES_T3", "t3"), "thread", "list", "--project", project, "--json"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"t3 thread list: {(out.stdout + out.stderr).strip() or out.returncode}")
+    data = json.loads(out.stdout)
+    threads = data.get("threads", []) if isinstance(data, dict) else data
+    return [t.get("threadId") or t.get("id") for t in threads if t.get("title") == title]
+
+
+ESCALATED = "Escalated:"  # how the skill's escalation review begins
+
+
+def is_verdict(r, head):
+    """An approval, a request for changes, or an escalation, from a review App on this
+    head. Not any review: GitHub records each inline reply as a COMMENTED review."""
+    if r["user"]["login"] not in APPROVERS or r["commit_id"] != head:
+        return False
+    return r["state"] in ("APPROVED", "CHANGES_REQUESTED") or (
+        r["state"] == "COMMENTED" and (r.get("body") or "").lstrip().startswith(ESCALATED))
+
+
+def verdict_given(repo, number, head):
+    """Whether this head's review is over on GitHub: it has a verdict, or the pull request
+    moved on from it or closed. A finished turn is not enough: a reviewer that waits for a
+    check ends its turn and is woken later."""
+    pr = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
+    if pr["state"] != "open" or pr["head"]["sha"] != head:
+        return True
+    reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"], repo)
+    return any(is_verdict(r, head) for page in reviews for r in page)
+
+
+def t3_received(thread_id, head):
+    """Whether the thread was sent a message naming this head: True, False, or None when
+    T3 cannot say. Every message the workflow sends names the full head."""
+    out = subprocess.run([env("DEPENDENCY_UPDATES_T3", "t3"), "thread", "show", thread_id, "--messages", "500", "--json"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        return False if GONE in out.stdout + out.stderr else None
+    messages = json.loads(out.stdout).get("messages") or []
+    return any(m.get("role") == "user" and head in (m.get("text") or "") for m in messages)
+
+
+def reconcile_send(repo, key, state_path, state):
+    """A new head sent to a saved thread whose answer was an error: when the thread did not
+    get it, put the entry back as it was, so the next run sends the head again."""
+    entry = state[key]
+    got = t3_received(entry["thread"], entry["sending"])
+    if got is None:
+        raise Fail(f"{repo}#{key}: cannot tell whether thread {entry['thread']} got head "
+                   f"{entry['sending'][:12]}; it keeps the slot")
+    if got:
+        entry.pop("sending")
+        entry.pop("prev_head", None)
+        save_state(state_path, state)
+        return True
+    log(f"{repo}#{key}: thread {entry['thread']} did not get head {entry['sending'][:12]}; it is sent again")
+    prev = entry.get("prev_head")
+    state[key] = {"thread": entry["thread"], "open": False, "repo": repo, **({"head": prev} if prev else {})}
+    save_state(state_path, state)
+    return False
+
+
+def release(state_path, state, key, forget_head, drop_thread=False):
+    entry = state[key]
+    entry["open"] = False
+    entry.pop("launch", None)
+    if forget_head:  # so the next run sends this head again
+        entry.pop("head", None)
+    if drop_thread:  # so the next run starts a new thread
+        entry.pop("thread", None)
+    save_state(state_path, state)
+
+
+def reconcile_launch(cfg, repo, key, state_path, state):
+    """A launch whose answer was lost: adopt the thread it started, so a retry never
+    starts a second reviewer. Its title is unique to the attempt."""
+    entry = state[key]
+    found = t3_threads_titled(cfg["project"], entry["launch"])
+    if len(found) > 1:
+        raise Fail(f"{repo}#{key}: {len(found)} threads are titled {entry['launch']!r}; settle the extra ones")
+    if not found:  # T3 never took it
+        log(f"{repo}#{key}: no thread from the launch {entry['launch']!r}; it is sent again")
+        release(state_path, state, key, forget_head=True)
+        return
+    entry["thread"] = found[0]
+    entry.pop("launch")
+    save_state(state_path, state)
+    print(f"{repo}#{key}: adopted thread {found[0]} from a launch whose answer was lost")
+
+
+def wait(cfg, repo, key, state_path, state):
+    """Hold the review slot until this head's review is over. While it is held, every
+    handle run waits on it again before it picks anything, so one thread runs at a time.
+    It is released when the head has a verdict on GitHub, or the pull request moved on;
+    when the thread failed, or T3 no longer has it, so the head is sent again; and when
+    an operator settles or archives the thread."""
+    entry = state[key]
+    if not entry.get("thread"):
+        reconcile_launch(cfg, repo, key, state_path, state)
+        if not entry.get("open"):
+            return
+    if entry.get("sending") and not reconcile_send(repo, key, state_path, state):
+        return
+    entry = state[key]
+    thread_id = entry["thread"]
+    deadline = time.monotonic() + THREAD_WAIT
+    registered = False
+    while True:
+        thread = t3_thread(thread_id)
+        if thread is None:
+            log(f"{repo}#{key}: T3 no longer has thread {thread_id}; the head is sent again")
+            release(state_path, state, key, forget_head=True, drop_thread=True)
+            return
+        if thread.get("settled") or thread.get("archived"):
+            print(f"{repo}#{key}: thread {thread_id} was settled or archived; its slot is free")
+            release(state_path, state, key, forget_head=False, drop_thread=True)
+            return
+        if not registered:  # again, in case the last run failed here
+            register_operator(thread_id, cfg["operator"])
+            registered = True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Fail(f"{repo}#{key}: thread {thread_id} has given no verdict on {entry['head'][:12]} "
+                       f"after {THREAD_WAIT}s; it keeps the slot")
+        w = subprocess.run([env("DEPENDENCY_UPDATES_T3_WAIT", "t3-thread-wait"), thread_id],
+                           capture_output=True, text=True,
+                           env=dict(os.environ, T3_THREAD_WAIT_TIMEOUT=str(max(1, int(left)))))
+        print(w.stdout.strip())
+        if w.returncode == 0:
+            if verdict_given(repo, key, entry["head"]):
+                release(state_path, state, key, forget_head=False)
+                return
+            # Its turn ended with no verdict, such as while it waits for a check
+            time.sleep(min(float(env("DEPENDENCY_UPDATES_SLOT_POLL", "60")), max(0, left)))
+            continue
+        if " ended " in w.stderr:
+            release(state_path, state, key, forget_head=True)
+        raise Fail(f"{repo}#{key}: thread {thread_id} did not finish: {w.stderr.strip() or w.returncode}")
+
+
+def review(cfg, repo, pr, state_path, state):
+    key = str(pr["number"])
+    saved = state.get(key, {})
+    provider, model, option = REVIEWER
+    thread = saved.get("thread")
+    if thread:  # a thread T3 lost, or an operator settled, gets no more messages
+        shown = t3_thread(thread)
+        if shown is None or shown.get("settled") or shown.get("archived"):
+            thread = None
+    # Never by title: an unrelated thread may share it. By the saved thread, or a new one
+    # whose title is unique to this attempt, recorded before it is sent: when the answer
+    # is lost, the next run finds the thread by that title instead of starting another.
+    title = f"Renovate: {repo}#{pr['number']} at {pr['headRefOid'][:7]} ({uuid.uuid4().hex[:6]})"
+    # A new head for a saved thread is marked as being sent, with the head before it, so a
+    # send whose answer is lost is checked against the thread and not taken as delivered
+    sent = {"thread": thread, "sending": pr["headRefOid"], **({"prev_head": saved["head"]} if saved.get("head") else {})}
+    state[key] = {"head": pr["headRefOid"], "open": True, "repo": repo,
+                  **(sent if thread else {"launch": title})}
+    save_state(state_path, state)
+    cmd = [env("DEPENDENCY_UPDATES_T3_START", "t3-thread-start"), "--project", cfg["project"],
+           "--title", title, "--provider", provider, "--model", model,
+           "--option", option, "--no-reuse-by-title", "--send-message-if-exists", "--message", "-"]
+    if thread:
+        cmd += ["--thread-id", thread, "--no-thread-id-fallback"]
+    out = subprocess.run(cmd, input=message(pr, repo, not thread), capture_output=True, text=True)
+    fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+    thread_id = fields.get("THREAD_ID") or ""
+    if out.returncode != 0 or not thread_id:
+        # The slot stays held: the next run adopts whatever this launch started, or checks
+        # whether the saved thread got the new head
+        raise Fail(f"t3-thread-start: {(out.stdout + out.stderr).strip() or 'printed no thread'}")
+    state[key].pop("launch", None)
+    state[key].pop("sending", None)
+    state[key].pop("prev_head", None)
+    state[key]["thread"] = thread_id
+    save_state(state_path, state)
+    print(f"{repo}#{pr['number']} at {pr['headRefOid'][:12]}: thread {thread_id} {fields.get('LINK', '')}")
+    wait(cfg, repo, key, state_path, state)
+
+
+def wait_open(cfg):
+    """Wait on every review thread still open, in any repository, before anything else:
+    a wait that timed out leaves its thread running, and one thread runs at a time."""
+    for name in sorted(os.listdir(state_dir("repos"))):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(state_dir("repos"), name)
+        with open(path) as f:
+            state = json.load(f)
+        for key in [k for k, v in sorted(state.items()) if v.get("open")]:
+            wait(cfg, state[key].get("repo", name[:-5].replace("__", "/")), key, path, state)
+
+
+def cmd_handle(cfg, repo):
+    """Review the lowest-numbered ready update whose head has no review yet, then queue the
+    repository again when another is ready. The handle runs share one Dagu queue, and each
+    waits first on any thread still open, so one review thread runs at a time."""
+    if cfg is None or repo not in cfg["repos"]:
+        print(f"{repo} is not listed; nothing to do")
+        return 0
+    wait_open(cfg)
+    # Listed after the waits, which can take hours, so the inventory is current
+    state_path, state = load_state(repo)
+    prs = open_updates(repo)
+    if len(prs) < LIST_LIMIT:  # a full page may have left some out: forget nothing then
+        live = {str(p["number"]) for p in prs}
+        for gone in [k for k in state if k not in live and not state[k].get("open")]:
+            del state[gone]  # merged or closed
+        save_state(state_path, state)
+    todo = [p for p in prs if state.get(str(p["number"]), {}).get("head") != p["headRefOid"]]
+    picked = next((p for p in todo if ready(repo, p)), None)
+    if picked is None:
+        print(f"{repo}: nothing ready")
+        return 0
+    review(cfg, repo, picked, state_path, state)
+    # Only after a review that finished: a failing one would otherwise queue itself forever
+    if len(todo) > 1:
+        enqueue(HANDLE_DAG, {"REPO": repo})
+    return 0
+
+
+def cmd_catch_up(cfg):
+    """Daily: queue each listed repository with an open update, for updates in repositories
+    with no CI and events that were missed."""
+    if cfg is None:
+        return 0
+    for repo in cfg["repos"]:
+        if open_updates(repo):
+            enqueue(HANDLE_DAG, {"REPO": repo})
+            print(f"queued {repo}")
+    return 0
+
+
+def workspace():
+    cfg_path = env("DEPENDENCY_UPDATES_WORKSPACE_CONFIG", "/etc/workspace/config.yml")
+    return yq_json(cfg_path, ".workspace") or "workspace"
+
+
+def snippet(cfg):
+    owners = sorted({r.split("/")[0] for r in cfg["repos"]})
+    lines = [
+        "# Written by `dependency-updates trowel` (workflows repo, main, bin/dependency-updates)",
+        "# from /workflows/local/dependency-updates.yml. Do not edit: the daily",
+        "# standard-dependency-updates run rewrites it. Every finished workflow run in the",
+        "# owner's repositories reaches the command, which queues a review only for a",
+        "# Renovate branch of a listed repository.",
+        "subjects:",
+    ]
+    for owner in owners:
+        lines += [
+            f"  - name: {workspace()}-dependency-updates-{owner}",
+            f"    subject: github.{owner}.*.workflow_run.completed",
+            "    transform:",
+            "      payload: '{\"REPO\": payload.repository.full_name, \"BRANCH\": payload.workflow_run.head_branch}'",
+            "    consumer:",
+            "      deliver_policy: new",
+            "      backoff: [1m, 5m, 15m, 30m]",
+            "    destinations:",
+            "      - name: dagu",
+            "        command:",
+            "          argv:",
+            "            - /workflows/main/bin/dependency-updates",
+            "            - event",
+            "          timeout: 20s",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_trowel(cfg, dry):
+    main = env("DEPENDENCY_UPDATES_TROWEL_CONFIG", "/etc/trowel/config.yml")
+    confd = os.path.join(os.path.dirname(main), "conf.d")
+    target = os.path.join(confd, SNIPPET)
+    if cfg is None or not cfg["repos"]:
+        if os.path.exists(target):
+            if dry:
+                print(f"would remove {target}")
+            else:
+                os.remove(target)
+                print(f"removed {target}: no repositories listed")
+        return 0
+    text = snippet(cfg)
+    if os.path.exists(target) and open(target).read() == text:
+        return 0
+    # Validate the whole configuration as it would be: one bad snippet stops every relay
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copy(main, os.path.join(tmp, "config.yml"))
+        os.mkdir(os.path.join(tmp, "conf.d"))
+        if os.path.isdir(confd):
+            for f in os.listdir(confd):
+                if f.endswith((".yml", ".yaml")) and f != SNIPPET:
+                    shutil.copy(os.path.join(confd, f), os.path.join(tmp, "conf.d", f))
+        with open(os.path.join(tmp, "conf.d", SNIPPET), "w") as f:
+            f.write(text)
+        out = subprocess.run([env("DEPENDENCY_UPDATES_TROWEL", "trowel"), "-config",
+                              os.path.join(tmp, "config.yml"), "-validate"], capture_output=True, text=True)
+        if out.returncode != 0:
+            raise Fail(f"the Trowel snippet does not validate, live one kept: {(out.stdout + out.stderr).strip()}")
+    if dry:
+        print(text, end="")
+        return 0
+    fd, tmp = tempfile.mkstemp(dir=confd, prefix=".dependency-updates.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+    print(f"wrote {target}")
+    return 0
+
+
+# -- Merge -------------------------------------------------------------------------------
+
+BRANCH_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9._/-]+$")
+
+
+def parse_target(url, head, base, base_sha):
+    m = URL_RE.match(url or "")
+    if not m or not SHA_RE.match(head or "") or not SHA_RE.match(base_sha or "") or not BRANCH_RE.match(base or ""):
+        raise Fail("give the pull request's URL, the full 40-character head, the base branch and the "
+                   "full 40-character commit the assessed diff started from")
+    return m.group(1), int(m.group(2))
+
+
+def cmd_merge(url, head, base, base_sha):
+    """For an agent: run the merge workflow, which holds the automation token, and wait for
+    its outcome."""
+    parse_target(url, head, base, base_sha)
+    run_id = f"merge-{uuid.uuid4().hex[:16]}"
+    enqueue(MERGE_DAG, {"URL": url, "HEAD": head, "BASE": base, "BASE_SHA": base_sha}, run_id=run_id)
+    result = os.path.join(state_dir("merges"), run_id + ".json")
+    deadline = time.monotonic() + MERGE_WAIT
+    while time.monotonic() < deadline:
+        if os.path.exists(result):
+            with open(result) as f:
+                r = json.load(f)
+            print(f"{r['outcome']}: {r['reason']} (Dagu run dependency-updates-merge/{run_id})")
+            return EXIT[r["outcome"]]
+        time.sleep(float(env("DEPENDENCY_UPDATES_POLL", "5")))
+    print(f"failed: no outcome after {MERGE_WAIT}s; see `dagu status --run-id {run_id} dependency-updates-merge`")
+    return 1
+
+
+def decide(cfg, url, head, base, base_sha):
+    """Check the update can merge, then fast-forward its base to the head. The approval is
+    of a diff: from base_sha on the base branch to the head. So the base must still be that
+    branch, and its tip that commit or one after it that the head contains."""
+    repo, number = parse_target(url, head, base, base_sha)
+    if isinstance(cfg, Fail):
+        return FAILED, str(cfg)
+    if cfg is None or repo not in cfg["repos"]:
+        return REFUSED, f"{repo} is not listed in this workspace's configuration"
+    pr = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
+    if pr["user"]["login"] != RENOVATE:
+        return REFUSED, f"its author is {pr['user']['login']}, not {RENOVATE}"
+    if pr["state"] != "open":
+        return REFUSED, f"it is {'merged' if pr.get('merged') else pr['state']}"
+    if pr["head"]["sha"] != head:
+        return MOVED, f"its head is now {pr['head']['sha']}"
+    if pr["head"]["repo"]["full_name"] != repo:
+        return REFUSED, "its head is on a fork"
+    if pr["base"]["ref"] != base:
+        return REFUSED, f"its base is {pr['base']['ref']}, and it was assessed against {base}"
+    buckets = checks(repo, head)
+    if not buckets and age(repo, head) < NO_CHECKS_GRACE:
+        return REFUSED, "no check has started on the head yet"
+    if "pending" in buckets:
+        return REFUSED, "a check is still running"
+    if any(b not in ("pass", "skipping") for b in buckets):
+        return REFUSED, "a check did not pass"
+    # Verdicts are on a head: each approver's latest on this one counts, and a request for
+    # changes on an earlier head is answered by the commits after it
+    reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"], repo)
+    latest = {}
+    for r in sorted((r for page in reviews for r in page), key=lambda r: r.get("submitted_at") or ""):
+        if (r["user"]["login"] in APPROVERS and r["commit_id"] == head
+                and r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")):
+            latest[r["user"]["login"]] = r
+    if any(r["state"] == "CHANGES_REQUESTED" for r in latest.values()):
+        return REFUSED, f"a reviewer's latest verdict on {head[:12]} requests changes"
+    if not any(r["state"] == "APPROVED" for r in latest.values()):
+        return REFUSED, f"no approving review from {' or '.join(APPROVERS)} on {head[:12]}"
+    now = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
+    if now["head"]["sha"] != head or now["state"] != "open":
+        return MOVED, f"its head moved to {now['head']['sha']} during the checks"
+    if now["base"]["ref"] != base:
+        return REFUSED, f"its base changed from {base} to {now['base']['ref']} during the checks"
+    tip = gh_json(["api", f"repos/{repo}/git/ref/heads/{base}"], repo)["object"]["sha"]
+    if tip != base_sha:
+        # A tip that left the assessed commit behind it, by a rewind or a force-push,
+        # would bring commits nobody assessed with the fast-forward
+        since = gh_json(["api", f"repos/{repo}/compare/{base_sha}...{tip}"], repo)
+        if since["status"] != "ahead":
+            return REFUSED, f"{base} is at {tip[:12]}, which does not follow the assessed {base_sha[:12]} ({since['status']})"
+    cmp = gh_json(["api", f"repos/{repo}/compare/{tip}...{head}"], repo)
+    if cmp["status"] != "ahead":
+        return MOVED, f"{base} is not an ancestor of the head ({cmp['status']})"
+    out = gh(["api", "-X", "PATCH", f"repos/{repo}/git/refs/heads/{base}", "-f", f"sha={head}",
+              "-F", "force=false"], repo, check=False)
+    if out.returncode != 0:
+        if "fast forward" in out.stdout + out.stderr:
+            return MOVED, f"{base} moved before the push"
+        return FAILED, f"updating {base}: {(out.stdout + out.stderr).strip()}"
+    return MERGED, f"{base} fast-forwarded to {head[:12]}"
+
+
+def cmd_merge_run(cfg, url, head, base, base_sha):
+    """The merge workflow's step, with the automation App's token."""
+    if os.environ.get("GIT_OPERATOR") != "automation":
+        raise Fail("merge-run runs only in the merge workflow; agents run `merge`")
+    run_id = env("DAG_RUN_ID", f"manual-{uuid.uuid4().hex[:8]}")
+    try:
+        outcome, reason = decide(cfg, url, head, base, base_sha)
+    except Fail as e:
+        outcome, reason = FAILED, str(e)
+    path = os.path.join(state_dir("merges"), run_id + ".json")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "w") as f:
+        json.dump({"outcome": outcome, "reason": reason, "url": url, "head": head, "base": base,
+                   "base_sha": base_sha}, f)
+    os.replace(tmp, path)
+    print(f"{outcome}: {reason}")
+    return 0 if outcome != FAILED else 1
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd == "merge" and len(args) == 4:
+            return cmd_merge(*args)
+        if cmd == "merge-run" and len(args) == 4:
+            try:
+                cfg = load_config()
+            except Fail as e:  # a refusal the waiting agent sees, not a silent timeout
+                cfg = e
+            return cmd_merge_run(cfg, *args)
+        cfg = load_config()
+        if cmd == "event" and not args:
+            return cmd_event(cfg)
+        if cmd == "handle" and len(args) == 1:
+            return cmd_handle(cfg, args[0])
+        if cmd == "catch-up" and not args:
+            return cmd_catch_up(cfg)
+        if cmd == "trowel" and args in ([], ["--dry-run"]):
+            return cmd_trowel(cfg, bool(args))
+    except Fail as e:
+        log(str(e))
+        return 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

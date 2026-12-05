@@ -156,3 +156,22 @@ Mnemonic commits a project's memories to that project's branch of the `memory` r
 [`standard-memory-push`](standard/standard-memory-push.yml) runs in every workspace nightly at 00:30 UTC. [skills/memory-push](skills/memory-push/SKILL.md) has the details.
 
 `tests/memory-push/push.sh` exercises synchronization, skipped stores, conflicts, uncommitted files, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs in temporary repositories. It wraps Git to verify that pushes are never forced.
+
+## Dependency updates
+
+A workspace that lists repositories in `/workflows/local/dependency-updates.yml` reviews their Renovate pull requests. An agent reads each update's release notes before it merges, and a fixer takes any update with findings. Without the file, nothing runs.
+
+```yaml
+project: /workspace/<project>   # the T3 project the review threads open in
+operator: <handle>              # the git operator the workflow registers for each thread
+repos: [wyrd-company/<name>]    # the repositories whose updates are reviewed
+```
+
+- [`standard-dependency-updates`](standard/standard-dependency-updates.yml) runs daily. It writes a Trowel snippet that sends the owner's `workflow_run.completed` events to `dependency-updates event`, and queues each listed repository with an open update: for repositories with no CI, and missed events.
+- `dependency-updates event` queues [`dependency-updates-handle`](sub-dags/dependency-updates-handle.yml) only for a Renovate branch of a listed repository.
+- The handle run reviews the lowest-numbered update whose checks have all finished, and whose head has no review yet. It messages the update's saved thread, or starts a new one titled `Renovate: <owner/repo>#<number> at <head>` on `gpt-6.1-terra` at high effort; it never finds a thread by title. Each new thread's title ends with an attempt ID, recorded before the launch, so a run whose launch answer was lost adopts that thread instead of starting a second one. It registers the configured operator for the thread, and holds the review slot until the head has a verdict from `wyrd-codex[bot]` or `wyrd-claude[bot]` (an approval, a request for changes, or a comment review beginning `Escalated:`), or the pull request moved on or closed: a finished turn is not enough. A new head sent to a saved thread is marked as being sent; when the send fails, the next run checks the thread's messages for that head, and sends it again when it is not there. Every handle run shares the `dependency-updates` queue and first waits on any slot still held, in any repository, so one review thread runs at a time. A slot is freed when its thread fails or T3 no longer has it (the head is sent again, to a new thread when T3 lost it), or when an operator settles or archives the thread: that is how to free a stuck slot by hand.
+- An agent merges with `dependency-updates merge <url> <head> <base> <base-commit>`, which runs [`dependency-updates-merge`](sub-dags/dependency-updates-merge.yml) with the automation App's token and waits for the outcome. The merge fast-forwards the base through GitHub's API. It refuses unless the repository is listed, the update is Renovate's, still at that head and still on that base, the base branch is at the base commit the assessed diff started from or a later commit the head contains, and every check and every status context on that commit passed (a head with no checks must be an hour old). The latest verdicts on that head from `wyrd-codex[bot]` and `wyrd-claude[bot]` must approve it, with none requesting changes.
+
+[skills/dependency-updates](skills/dependency-updates/SKILL.md) is what the agents follow.
+
+Run `tests/dependency-updates/test.py` to exercise the event filter, the handle runs and their failures, the catch-up and every merge refusal, with `gh`, Dagu, T3 and `git-operator` stubbed.

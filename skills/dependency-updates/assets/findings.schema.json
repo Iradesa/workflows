@@ -1,0 +1,89 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "dependencies",
+    "findings",
+    "notes",
+    "unread"
+  ],
+  "properties": {
+    "dependencies": {
+      "description": "Each dependency the update changes, with the versions it moves between.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "from",
+          "to"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "findings": {
+      "description": "Each change the repository must act on. Empty when there is none.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "dependency",
+          "summary",
+          "evidence"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "breaking",
+              "migration",
+              "deprecation",
+              "behaviour",
+              "security",
+              "other"
+            ]
+          },
+          "dependency": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "evidence": {
+            "description": "Where it is said: a material file and line, and the repository file and line it affects when there is one.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "description": "Bug fixes and security fixes that concern how the repository uses the dependency, changes checked and found not to reach it, and breaking changes or migrations that could not be shown to reach it: everything that is not a finding.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "unread": {
+      "description": "Each version in the range whose release notes or changelog were not in the material.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

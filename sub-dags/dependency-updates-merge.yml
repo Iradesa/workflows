@@ -1,0 +1,26 @@
+# Merges a Renovate pull request a reviewer approved, with the automation App's token.
+# Agents start it with `dependency-updates merge <url> <head> <base> <base-commit>`, which
+# waits for the outcome this writes. It fast-forwards BASE to HEAD only when the pull
+# request is Renovate's, open, at HEAD, still on BASE, BASE has not left BASE_SHA (the
+# commit the assessed diff started from), every check passed, and its latest verdict from
+# our review Apps approves HEAD. See skills/dependency-updates.
+description: Fast-forward the base of an approved Renovate pull request
+
+shell: bash
+
+params:
+  - URL: ""
+  - HEAD: ""
+  - BASE: ""
+  - BASE_SHA: ""
+
+overlap_policy: all
+timeout_sec: 300
+
+steps:
+  - name: merge
+    run: dependency-updates merge-run "$URL" "$HEAD" "$BASE" "$BASE_SHA"
+
+handler_on:
+  failure:
+    run: notify-send --title "dependency-updates-merge failed" --priority high --url "${URL}" --message "A Renovate merge failed (Dagu run ${DAG_RUN_ID}). See the run's log."
