@@ -20,7 +20,8 @@ In each case the whole group is killed with SIGKILL, so a CMD that ignores SIGTE
 child it left behind, cannot outlive this process; in the first three, CMD is also reaped
 before this process ends.
 
-Used by t3-thread-wait for each read it makes, so its deadline holds.
+Used by t3-thread-wait for each read it makes, so its deadline holds. Needs Python 3.11 or
+later (Popen's process_group) and Linux (prctl).
 """
 
 from __future__ import annotations
