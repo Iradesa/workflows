@@ -54,12 +54,29 @@ usec() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000000 }'; }
 sec() { awk -v u="$1" 'BEGIN { printf "%.6f", u / 1000000 }'; }
 deadline=$(( $(now) + $(usec "$timeout") )) step=$(usec "$interval") misses=0 status=unknown
 late() { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }  # the last status seen
+# bounded SECONDS CMD...: runs CMD in a process group of its own and, when SECONDS run out,
+# kills the whole group with SIGKILL and returns 124. A read that ignores SIGTERM, or a child
+# of it that holds the output open, cannot keep the wait past its deadline: timeout(1) only
+# signals the command it started, and uutils' timeout waits for it whatever the signal.
+bounded() {
+    python3 -I -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    code = p.wait(timeout=float(sys.argv[1]))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    sys.exit(124)
+sys.exit(code if code >= 0 else 128 - code)
+' "$@"
+}
 
 while :; do
     left=$((deadline - $(now)))
     [ "$left" -gt 0 ] || late
     # A show that outlasts the deadline counts as a failed one
-    if shown=$(timeout "$(sec "$left")" t3 thread show "$id" --messages 1 --json) \
+    if shown=$(bounded "$(sec "$left")" t3 thread show "$id" --messages 1 --json) \
         && seen=$(jq -er '.thread.status' <<<"$shown"); then
         misses=0 status=$seen
         case $status in
@@ -116,7 +133,7 @@ jq -e '[("commits", "pull_requests") as $k | if has($k) then .[$k] | type == "ar
 gh_api() {
     local left=$((deadline - $(now)))
     [ "$left" -gt 0 ] || return 124
-    GH_REPO=$1 timeout "$(sec "$left")" gh api "$2" --jq "$3" </dev/null 2>&1
+    GH_REPO=$1 bounded "$(sec "$left")" gh api "$2" --jq "$3" </dev/null 2>&1
 }
 failed_read() { # failed_read STATUS CLAIM WHAT OUTPUT
     [ "$1" -ne 124 ] || bad "it claims $2, and the timeout (${timeout}s) ran out while GitHub was read"

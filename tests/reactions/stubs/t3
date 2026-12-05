@@ -9,7 +9,9 @@
 #                                    contents of $STUB_T3_REPLY_FILE, and
 #                                    $STUB_T3_PENDING [0] pending requests. Fails for an
 #                                    unknown ID, or every time when STUB_T3_SHOW_FAIL is
-#                                    set; STUB_T3_SHOW_DELAY slows it
+#                                    set; STUB_T3_SHOW_DELAY slows it, and with
+#                                    STUB_T3_IGNORE_TERM it ignores SIGTERM, as does
+#                                    its sleep, and writes its pid to t3.pid
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
 #   thread send ID -                 saves stdin to send.message
@@ -30,6 +32,7 @@ case "$1 $2" in
             exit
         fi
         [ -z "${STUB_T3_SHOW_FAIL:-}" ] || { echo "t3: server unavailable" >&2; exit 1; }
+        if [ -n "${STUB_T3_IGNORE_TERM:-}" ]; then trap '' TERM; echo $$ >"$STUB_STATE/t3.pid"; fi
         sleep "${STUB_T3_SHOW_DELAY:-0}"
         jq -e --arg id "$id" 'any(.[]; .threadId == $id)' "$threads" >/dev/null \
             || { echo "t3: no thread $id" >&2; exit 1; }

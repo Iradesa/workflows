@@ -429,6 +429,26 @@ rm "$STUB_STATE/shows.$id"
 T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_STATUS=running STUB_T3_PENDING=1 run t3-thread-wait "$id"
 check "without --result it waits for the timeout, as before" logged stderr "still running after 1s"
 
+# A read that ignores SIGTERM, with a child (its sleep) holding the output open: the whole
+# group is killed at the deadline, in the poll and in the claim checks alike
+new_case t3-wait-show-ignores-term
+started
+start=$EPOCHREALTIME
+T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_SHOW_DELAY=4 STUB_T3_IGNORE_TERM=1 run t3-thread-wait "$id"
+check "a show that ignores SIGTERM still ends the wait at the timeout" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.6) }'
+check "failing it" is "$rc" 1
+check "with nothing of the show left running" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
+
+new_case t3-result-deadline-ignores-term
+started; github
+start=$EPOCHREALTIME
+XDG_STATE_HOME="$STUB_STATE/xdg" T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_DELAY=3 STUB_GH_IGNORE_TERM=1 \
+    STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
+check "a GitHub read that ignores SIGTERM still ends the wait at the timeout" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.6) }'
+check "failing it" is "$rc" 1
+check "and saying so" logged stderr "ran out while GitHub was read"
+check "with nothing of the read left running" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh.pid"
+
 new_case t3-result-pending-completed
 started
 XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_PENDING=1 STUB_T3_REPLY='RESULT: {}' run t3-thread-wait --result "$id"
