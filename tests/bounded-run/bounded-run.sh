@@ -12,7 +12,9 @@ here="$root/tests/bounded-run"
 scratch="$(mktemp -d)"
 trap '[ -n "${KEEP_SCRATCH:-}" ] || rm -rf "$scratch"' EXIT
 export PATH="$root/bin:$PATH"
-CLEANUP=0.3 SLACK=0.25
+# SLACK covers starting Python and bash on a busy host (a load average of 60 needed more
+# than 0.25 s); SECONDS is long enough that a fixture writes before it runs out
+CLEANUP=0.3 SLACK=0.5
 
 failures=0 checks=0
 check() { # check DESCRIPTION COMMAND...
@@ -53,10 +55,10 @@ check "a command ended by signal 15 gives 143" is "$rc" 143
 new_case delayed
 # The command writes part of its answer and exits; a child writes the rest 0.3 s later
 fixture cmd 'printf "{\"thread\": "; (sleep 0.3; printf "{\"status\": \"completed\"}}\n") &'
-run 2 "$state/cmd"
+run 3 "$state/cmd"
 check "output a child finishes after the command exits is kept (${t}s)" is "$out" '{"thread": {"status": "completed"}}'
 check "and the read succeeds" is "$rc" 0
-check "once the output ends" under "$t" 1
+check "once the output ends, well before SECONDS" under "$t" 1.5
 
 new_case closes-output
 run 2 bash -c 'exec >&- 2>&-; sleep 0.3; exit 4'
@@ -76,10 +78,10 @@ kill "$(cat "$state/child.pid")"
 
 new_case never-ends
 fixture cmd 'echo $$ >"$1"; echo partial; exec sleep 10'
-run 0.5 "$state/cmd" "$state/cmd.pid"
+run 1.5 "$state/cmd" "$state/cmd.pid"
 check "a command that outlives SECONDS gives 124" is "$rc" 124
 check "with what it wrote so far" is "$out" partial
-check "by SECONDS + CLEANUP (${t}s)" under "$t" "$(limit 0.5)"
+check "by SECONDS + CLEANUP (${t}s)" under "$t" "$(limit 1.5)"
 check "and is gone" gone "$state/cmd.pid"
 
 new_case ignores-term
@@ -92,9 +94,9 @@ check "and is gone" gone "$state/cmd.pid"
 new_case idle-holder
 # The command answers and exits; a child holds the output open and writes nothing
 fixture cmd 'sleep 10 & echo $! >"$1"; echo "{}"'
-run 1 "$state/cmd" "$state/holder.pid"
+run 1.5 "$state/cmd" "$state/holder.pid"
 check "an idle child holding the output costs the deadline: 124" is "$rc" 124
-check "no more (${t}s)" under "$t" "$(limit 1)"
+check "no more (${t}s)" under "$t" "$(limit 1.5)"
 check "with the command's output" is "$out" "{}"
 check "and the child is gone" gone "$state/holder.pid"
 
