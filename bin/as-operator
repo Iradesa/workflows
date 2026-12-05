@@ -15,6 +15,8 @@
 # and pushes over SSH with their key from the Wyrwood SSH agent. Dagu does not pass
 # SSH_AUTH_SOCK to steps, so it is set to the Wyrwood agent when unset.
 #
+# The git shim (~/.local/bin/git, workspace-dotfiles) must be the first git on PATH, as
+# base.yml puts it; a DAG that sets its own PATH has to keep it, or this refuses.
 # `gh` is untouched: issues and pull requests stay the workspace's GitHub App's.
 # Refused inside a T3 thread (T3CODE_THREAD_ID set), where the thread's registration
 # decides who commits, and for `automation`, which is the default it replaces.
@@ -32,6 +34,12 @@ fi
 [ "$handle" != automation ] || { echo "as-operator: automation is the identity this replaces; name an operator" >&2; exit 2; }
 [ -r "$HOME/.config/git/operators/$handle" ] || {
     echo "as-operator: unknown operator '$handle' (no ~/.config/git/operators/$handle)" >&2; exit 2; }
+# The git shim applies OPERATOR; any other git ignores it, and with the App's identity
+# removed it would fail, or commit as whoever git's own config names
+git_path=$(command -v git || true)
+head -c 512 "${git_path:-/dev/null}" 2>/dev/null | grep -q '^# git shim:' || {
+    echo "as-operator: the git first on PATH (${git_path:-none}) is not the workspace's git shim (~/.local/bin/git), which applies the operator; put it first on PATH" >&2
+    exit 2; }
 
 for var in $(compgen -e); do
     case $var in

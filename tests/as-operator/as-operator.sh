@@ -72,6 +72,9 @@ for h in automation nobody ../tester ''; do
 done
 run as_dagu as-operator tester
 check "with no command" is "$rc" 2
+run as_dagu env PATH="$root/bin:/usr/bin:/bin" as-operator tester git --version
+check "when the first git on PATH is not the shim" is "$rc" 2
+check "saying so" has "$(cat "$state/stderr")" "is not the workspace's git shim"
 
 new_case git
 git init -q --bare "$state/remote.git"
