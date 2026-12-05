@@ -11,8 +11,10 @@
 # whose last line is not `RESULT: ` and exactly one JSON object, on a result whose
 # `status` is `failed`, and on a commit or pull request in the result's `commits` or
 # `pull_requests` that is not on GitHub as reported (bin/t3-thread-wait has the format),
-# all within TIMEOUT_SEC. RESULT_FILE then holds the result object, as one line of JSON;
-# without READ_RESULT there is no RESULT_FILE output.
+# all within TIMEOUT_SEC + 0.25 s. RESULT_FILE holds the result object, as one line of
+# JSON, whenever one was read, even when the wait then fails on it, as for a reported
+# failure: the sub-DAG still fails, and its outputs are set. Without READ_RESULT the steps
+# run as they did before READ_RESULT existed, and there is no RESULT_FILE output.
 description: Wait for a T3 Code thread to complete and save its reply, and its result when asked
 
 params:
@@ -33,7 +35,10 @@ steps:
       - T3_THREAD_WAIT_INTERVAL: ${INTERVAL_SEC}
     run: |
       if [ "${READ_RESULT}" = true ]; then
-        t3-thread-wait --result "$THREAD_ID"
+        # Its status goes to the verdict step, so the outputs below are set on a failure too
+        rc=0
+        t3-thread-wait --result "$THREAD_ID" || rc=$?
+        echo "EXIT=$rc"
       else
         t3-thread-wait "$THREAD_ID"
       fi
@@ -61,3 +66,11 @@ steps:
     output: RESULT_FILE
     run: |
       printf '%s\n' "${RESULT}" | awk -F= '$1 == "RESULT_FILE" { sub(/^[^=]*=/, ""); print; exit }'
+  # With READ_RESULT, the wait's own status, once the outputs above are set
+  - name: verdict
+    depends: [status, created_at, reply_file, result_file]
+    preconditions:
+      - condition: "${READ_RESULT}"
+        expected: "true"
+    run: |
+      exit "$(printf '%s\n' "${RESULT}" | awk -F= '$1 == "EXIT" { print $2; exit }')"

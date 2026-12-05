@@ -726,6 +726,41 @@ dagu_case
 check "a reported failure fails the parent's step" has "$(cat "$STUB_STATE/dagu.out")" "Result: Failed"
 check "and the steps after it do not run" test ! -e "$STUB_STATE/after"
 
+new_case t3-dagu-failed-result-outputs
+# A caller that handles the failure itself still gets the result object (review round 5)
+printf 'RESULT: {"status":"failed","reason":"fixture refusal"}\n' >"$STUB_STATE/reply"
+mkdir -p "$STUB_STATE/dags"
+cat >"$STUB_STATE/dags/parent.yml" <<EOT
+shell: bash
+steps:
+  - id: s
+    action: dag.run
+    with:
+      dag: t3-thread-start
+      params: {PROJECT: /p, TITLE: agent step, MESSAGE: Push it.}
+    output: S
+  - id: w
+    depends: [s]
+    action: dag.run
+    with:
+      dag: t3-thread-wait
+      params: {THREAD_ID: "\${S.outputs.THREAD_ID}", INTERVAL_SEC: "0", READ_RESULT: "true"}
+    output: W
+    continue_on:
+      failure: true
+  - id: handle
+    depends: [w]
+    env:
+      - RESULT_FILE: \${W.outputs.RESULT_FILE}
+      - W_JSON: \${W}
+    run: |
+      cp "\$RESULT_FILE" "\$STUB_STATE/received"
+      printf '%s' "\$W_JSON" | jq -r .status >"\$STUB_STATE/wait-status"
+EOT
+dagu_case
+check "the failed wait still names its result file" is "$(jq -c . "$STUB_STATE/received" 2>&1)" '{"status":"failed","reason":"fixture refusal"}'
+check "and is still a failure" is "$(cat "$STUB_STATE/wait-status" 2>&1)" failed
+
 new_case t3-dagu-unchanged
 # An existing caller's parameters (the release-watch handler's), nothing new
 printf 'Assessed.\n' >"$STUB_STATE/reply"
