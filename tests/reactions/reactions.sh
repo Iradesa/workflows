@@ -10,6 +10,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 scratch="$(mktemp -d)"
 trap '[ -n "${KEEP_SCRATCH:-}" ] || rm -rf "$scratch"' EXIT
+export DAGU_HOME="$scratch/dagu"
 export PATH="$root/tests/reactions/stubs:$root/bin:$PATH"
 export GH_WORKFLOW_RUN_INTERVAL=0
 
@@ -138,7 +139,13 @@ env:
 EOT
 printf 'skip_examples: true\npaths:\n  base_config: %s\n  dags_dir: %s\n  alt_dags_dir: %s\n  data_dir: %s\n  log_dir: %s\n' \
     "$STUB_STATE/base.yml" "$STUB_STATE/dags" "$root/sub-dags" "$STUB_STATE/data" "$STUB_STATE/logs" >"$STUB_STATE/config.yml"
+event_store=$(dagu config --config "$STUB_STATE/config.yml" --values --format json | jq -r '.[] | select(.key == "paths.event_store_dir") | .value')
+if [[ "$event_store" != "$DAGU_HOME/logs/admin/events" ]]; then
+    echo "Refusing to run test DAG: event store is outside the test Dagu home: $event_store" >&2
+    exit 1
+fi
 (cd "$STUB_STATE" && dagu start --config "$STUB_STATE/config.yml" "$STUB_STATE/dags/parent.yml" >/dev/null 2>&1) || true
+check "the test DAG writes events inside its isolated store" grep -Rq '"dag_name":"parent"' "$event_store"
 check "a parent DAG gets the reply verbatim, indented and unexpanded" \
     cmp "$STUB_STATE/received" "$STUB_STATE/reply"
 
