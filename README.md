@@ -162,10 +162,13 @@ Mnemonic commits a project's memories to that project's branch of the `memory` r
 A workspace that lists repositories in `/workflows/local/dependency-updates.yml` reviews their Renovate pull requests. An agent reads each update's release notes before it merges, and a fixer takes any update with findings. Without the file, nothing runs.
 
 ```yaml
-project: /workspace/<project>   # the T3 project the review threads open in
 operator: <handle>              # the git operator the workflow registers for each thread
-repos: [wyrd-company/<name>]    # the repositories whose updates are reviewed
+repos:                          # the repositories whose updates are reviewed
+  wyrd-company/<name>: <project> # the T3 project its review threads open in: a path in it, or its ID
+project: <project>              # optional: for a repository mapped to nothing
 ```
+
+Map each repository to the T3 project that holds its checkout, so its reviewer opens beside the code: the repository's own folder, such as `/workspace/<project>/<name>`, when it is a T3 project, as T3 resolves a path to the most specific project that contains it. `repos` may also be a plain list, each using `project`. A repository whose project T3 does not have fails its handle run before the run takes the review slot, so it holds back no other repository. A thread already started stays in its project when the map changes.
 
 - [`standard-dependency-updates`](standard/standard-dependency-updates.yml) runs daily. It writes a Trowel snippet that sends the owner's `workflow_run.completed` events to `dependency-updates event`, and queues each listed repository with an open update: for repositories with no CI, and missed events.
 - `dependency-updates event` queues [`dependency-updates-handle`](sub-dags/dependency-updates-handle.yml) only for a Renovate branch of a listed repository.

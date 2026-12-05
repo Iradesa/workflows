@@ -83,6 +83,9 @@ if name == "t3":
         out({"thread": {"threadId": args[2], "status": "idle", "settled": args[2] in fx.get("settled", []),
                         "archived": False}, "messages": fx.get("messages", [])})
     if args[:2] == ["thread", "list"]:
+        if args[args.index("--project") + 1] in fx.get("no_projects", []):
+            print(f"No T3 Code project matches '{args[3]}'. Pass a project id or a path inside a project.")
+            sys.exit(0)
         out(fx.get("t3_list", []))
     sys.exit(f"stub t3: unexpected {args}")
 if name == "t3-thread-start":

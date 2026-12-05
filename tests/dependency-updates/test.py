@@ -202,6 +202,57 @@ check("once the open thread finishes, the next review starts",
 with open(config, "w") as f:
     f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}]\n")
 
+
+# -- projects ----------------------------------------------------------------------------
+def project_of(start):
+    return start["args"][start["args"].index("--project") + 1]
+
+
+def configure(text):
+    with open(config, "w") as f:
+        f.write(text)
+
+
+shutil.rmtree(os.path.join(tmp, "state"))
+configure(f"operator: someone\nrepos:\n  {REPO}: /workspace/example/example\n  wyrd-company/second:\n"
+          "project: /workspace/fallback\n")
+p, calls = run(["handle", REPO], BASE)
+start = tools(calls, "t3-thread-start")
+check("a mapped repository's thread opens in its own project",
+      p.returncode == 0 and start and project_of(start[0]) == "/workspace/example/example", p.stdout + p.stderr)
+p, calls = run(["handle", "wyrd-company/second"], other)
+start = tools(calls, "t3-thread-start")
+check("a repository mapped to nothing uses project",
+      start and project_of(start[0]) == "/workspace/fallback", p.stdout + p.stderr)
+configure(f"operator: someone\nrepos:\n  {REPO}:\n")
+p, calls = run(["handle", REPO], BASE)
+check("a repository with no project and no fallback is a configuration error",
+      p.returncode == 1 and "no T3 project" in p.stderr and not calls, p.stderr)
+configure(f"operator: someone\nrepos: {REPO}\n")
+p, calls = run(["handle", REPO], BASE)
+check("repos that is neither a map nor a list is a configuration error", p.returncode == 1 and not calls, p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+configure(f"operator: someone\nrepos:\n  {REPO}: /workspace/example/example\n")
+lost = copy.deepcopy(BASE)
+lost["prs"][REPO] = lost["prs"][REPO][1:]
+lost["start_fails"] = True
+p, calls = run(["handle", REPO], lost)
+configure(f"operator: someone\nrepos:\n  {REPO}: /workspace/moved\n")
+lost["start_fails"] = False
+p, calls = run(["handle", REPO], lost)
+listed = [c["args"] for c in tools(calls, "t3") if c["args"][:2] == ["thread", "list"]]
+check("a lost launch is looked for in the project it was launched in",
+      listed and listed[0][listed[0].index("--project") + 1] == "/workspace/example/example", listed)
+shutil.rmtree(os.path.join(tmp, "state"))
+missing = copy.deepcopy(lost)
+missing["no_projects"] = ["/workspace/moved"]
+p, calls = run(["handle", REPO], missing)
+check("a project T3 does not have fails the run before it takes the slot",
+      p.returncode == 1 and "no T3 project" in p.stderr and not tools(calls, "t3-thread-start")
+      and saved() == {}, p.stderr)
+configure(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}]\n")
+
 shutil.rmtree(os.path.join(tmp, "state"))
 broken = copy.deepcopy(BASE)
 broken["operator_fails"] = True

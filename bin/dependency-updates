@@ -17,9 +17,12 @@ Usage:
 The configuration is /workflows/local/dependency-updates.yml ($DEPENDENCY_UPDATES_CONFIG).
 Without it, every command does nothing. Its keys:
 
-  project: /workspace/<project>   # the T3 project the review threads open in
   operator: <handle>              # the git operator registered for each thread
-  repos: [owner/name, ...]        # the repositories whose updates are reviewed
+  repos:                          # the repositories whose updates are reviewed, each with
+    owner/name: <project>         # the T3 project (a path in it, or its ID) its threads open in
+  project: <project>              # optional: for a repository given no project of its own
+
+repos may also be a list of owner/name, each using project.
 
 <base> and <base-commit> are the branch the update was assessed against and the commit
 its diff started from (the merge base). merge exits 0 when merged, 3 when the head or the
@@ -97,13 +100,22 @@ def load_config():
     unknown = set(cfg) - {"project", "operator", "repos"}
     if unknown:
         raise Fail(f"{path}: unknown keys {sorted(unknown)}")
-    for key in ("project", "operator"):
-        if not isinstance(cfg.get(key), str) or not cfg[key]:
-            raise Fail(f"{path}: {key} must be set")
-    repos = cfg.get("repos") or []
-    if not isinstance(repos, list) or not all(isinstance(r, str) and REPO_RE.match(r) for r in repos):
-        raise Fail(f"{path}: repos must be a list of owner/name")
-    cfg["repos"] = repos
+    if not isinstance(cfg.get("operator"), str) or not cfg["operator"]:
+        raise Fail(f"{path}: operator must be set")
+    default = cfg.get("project")
+    if default is not None and (not isinstance(default, str) or not default):
+        raise Fail(f"{path}: project must be a T3 project")
+    repos = cfg.get("repos") or {}
+    if isinstance(repos, list):
+        repos = {r: None for r in repos} if all(isinstance(r, str) for r in repos) else None
+    if not isinstance(repos, dict) or not all(isinstance(r, str) and REPO_RE.match(r) for r in repos):
+        raise Fail(f"{path}: repos must map each owner/name to its T3 project")
+    for repo, project in repos.items():
+        project = project or default
+        if not isinstance(project, str) or not project:
+            raise Fail(f"{path}: {repo} has no T3 project, and there is no project to fall back on")
+        repos[repo] = project
+    cfg["repos"] = repos  # owner/name: project, in the file's order
     return cfg
 
 
@@ -255,10 +267,16 @@ def t3_thread(thread_id):
     return data.get("thread", data)
 
 
+class NoProject(Fail):
+    pass
+
+
 def t3_threads_titled(project, title):
     """Every thread in the project with this exact title."""
     out = subprocess.run([env("DEPENDENCY_UPDATES_T3", "t3"), "thread", "list", "--project", project, "--json"],
                          capture_output=True, text=True)
+    if "No T3 Code project matches" in out.stdout + out.stderr:
+        raise NoProject(f"no T3 project matches {project!r}: map the repository to one in the configuration")
     if out.returncode != 0:
         raise Fail(f"t3 thread list: {(out.stdout + out.stderr).strip() or out.returncode}")
     data = json.loads(out.stdout)
@@ -335,7 +353,14 @@ def reconcile_launch(cfg, repo, key, state_path, state):
     """A launch whose answer was lost: adopt the thread it started, so a retry never
     starts a second reviewer. Its title is unique to the attempt."""
     entry = state[key]
-    found = t3_threads_titled(cfg["project"], entry["launch"])
+    # The project it was launched in, which the configuration may since have changed
+    project = entry.get("project") or cfg["repos"].get(repo) or cfg.get("project")
+    if not project:
+        raise Fail(f"{repo}#{key}: no T3 project to find the launch {entry['launch']!r} in")
+    try:
+        found = t3_threads_titled(project, entry["launch"])
+    except NoProject:
+        found = []  # with no such project, nothing was started in it
     if len(found) > 1:
         raise Fail(f"{repo}#{key}: {len(found)} threads are titled {entry['launch']!r}; settle the extra ones")
     if not found:  # T3 never took it
@@ -411,13 +436,15 @@ def review(cfg, repo, pr, state_path, state):
     # whose title is unique to this attempt, recorded before it is sent: when the answer
     # is lost, the next run finds the thread by that title instead of starting another.
     title = f"Renovate: {repo}#{pr['number']} at {pr['headRefOid'][:7]} ({uuid.uuid4().hex[:6]})"
+    if not thread:  # a project T3 does not have fails here, before the slot is taken
+        t3_threads_titled(cfg["repos"][repo], title)
     # A new head for a saved thread is marked as being sent, with the head before it, so a
     # send whose answer is lost is checked against the thread and not taken as delivered
     sent = {"thread": thread, "sending": pr["headRefOid"], **({"prev_head": saved["head"]} if saved.get("head") else {})}
     state[key] = {"head": pr["headRefOid"], "open": True, "repo": repo,
-                  **(sent if thread else {"launch": title})}
+                  **(sent if thread else {"launch": title, "project": cfg["repos"][repo]})}
     save_state(state_path, state)
-    cmd = [env("DEPENDENCY_UPDATES_T3_START", "t3-thread-start"), "--project", cfg["project"],
+    cmd = [env("DEPENDENCY_UPDATES_T3_START", "t3-thread-start"), "--project", cfg["repos"][repo],
            "--title", title, "--provider", provider, "--model", model,
            "--option", option, "--no-reuse-by-title", "--send-message-if-exists", "--message", "-"]
     if thread:
