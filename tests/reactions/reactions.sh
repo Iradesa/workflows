@@ -518,13 +518,17 @@ steps:
     depends: [w]
     env:
       - RESULT_FILE: \${W.outputs.RESULT_FILE}
-    run: cp "\$RESULT_FILE" "\$STUB_STATE/received"
+      - W_JSON: \${W}
+    run: |
+      cp "\$RESULT_FILE" "\$STUB_STATE/received"
+      printf '%s' "\$W_JSON" | jq -r '.outputs | keys | join(" ")' >"\$STUB_STATE/keys"
 EOT
 dagu_case
 check "THREAD_OPERATOR registers the operator for the thread" is "$(registered thread-0)" tester
 check "OUTPUT_SCHEMA reaches t3" has "$(cat "$STUB_STATE/start.argv" 2>&1)" "--output-schema $STUB_STATE/schema.json"
 check "and READ_RESULT gives the parent the checked result" is "$(jq -c . "$STUB_STATE/received" 2>&1)" \
     "$(sed -n 's/^RESULT: //p' "$STUB_STATE/reply" | jq -c .)"
+check "with RESULT_FILE added to the outputs" is "$(cat "$STUB_STATE/keys" 2>&1)" "CREATED_AT REPLY_FILE RESULT RESULT_FILE STATUS"
 
 new_case t3-dagu-failed-result
 printf 'RESULT: {"status":"failed","reason":"could not"}\n' >"$STUB_STATE/reply"
@@ -587,6 +591,12 @@ steps:
     run: |
       cp "$REPLY_FILE" "$STUB_STATE/received"
       echo "$LINK" >"$STUB_STATE/link"
+  - id: keys
+    depends: [done]
+    env:
+      - DONE_JSON: ${DONE}
+    run: |
+      printf '%s' "$DONE_JSON" | jq -r '.outputs | keys | join(" ")' >"$STUB_STATE/keys"
 EOT
 dagu_case
 check "succeeds" has "$(cat "$STUB_STATE/dagu.out")" "Result: Succeeded"
@@ -594,6 +604,7 @@ check "with the same thread arguments" is "$(cat "$STUB_STATE/start.argv" 2>&1)"
 check "registers no operator" is "$(registered thread-0)" ""
 check "passes the link" is "$(cat "$STUB_STATE/link" 2>&1)" "https://t3/thread-0"
 check "and the reply" cmp "$STUB_STATE/received" "$STUB_STATE/reply"
+check "the wait's outputs are main's, with no RESULT_FILE" is "$(cat "$STUB_STATE/keys" 2>&1)" "CREATED_AT REPLY_FILE RESULT STATUS"
 
 # --- artifact-wait ----------------------------------------------------------------
 

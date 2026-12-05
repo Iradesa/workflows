@@ -11,7 +11,8 @@
 # whose last line is not `RESULT: ` and exactly one JSON object, on a result whose
 # `status` is `failed`, and on a commit or pull request in the result's `commits` or
 # `pull_requests` that is not on GitHub as reported (bin/t3-thread-wait has the format),
-# all within TIMEOUT_SEC. RESULT_FILE then holds the result object, as one line of JSON.
+# all within TIMEOUT_SEC. RESULT_FILE then holds the result object, as one line of JSON;
+# without READ_RESULT there is no RESULT_FILE output.
 description: Wait for a T3 Code thread to complete and save its reply, and its result when asked
 
 params:
@@ -51,8 +52,12 @@ steps:
     output: REPLY_FILE
     run: |
       printf '%s\n' "${RESULT}" | awk -F= '$1 == "REPLY_FILE" { sub(/^[^=]*=/, ""); print; exit }'
+  # Only when asked, so a caller without READ_RESULT gets the same outputs as before
   - name: result_file
     depends: [wait]
+    preconditions:
+      - condition: "${READ_RESULT}"
+        expected: "true"
     output: RESULT_FILE
     run: |
       printf '%s\n' "${RESULT}" | awk -F= '$1 == "RESULT_FILE" { sub(/^[^=]*=/, ""); print; exit }'
