@@ -6,6 +6,8 @@ description: >
 
 The workspace manager is not one thread. It is a kind of job: something triggers, and a workflow starts a thread in this workspace that reacts to it. `bin/workspace-manager` runs each job's trigger, and each job has a page here that the thread follows.
 
+The scope is _only_ the current workspace. There is no need to check or worry about other workspace's management.
+
 | Job | Trigger | Page |
 |---|---|---|
 | Reconcile with the workspace standard | A push to skills that changes the workspace standard, and a daily check | [references/standard.md](references/standard.md) |
