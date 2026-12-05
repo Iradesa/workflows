@@ -1,10 +1,12 @@
 ---
 name: dependency-updates
 description: >
-  Use when a workflow starts you on a Renovate pull request or tells you one has a new head, or when you fix or review a dependency update with findings for the thread that handles it. Covers the untrusted material and the read-only reader, assessing an update, the review verdict, merging through the merge workflow, fixing an update with findings and its review rounds, and escalating to an operator. Not for adopting, evaluating or pinning a dependency (`standards`), reviewing other pull requests (`review`), or reaching a person outside the thread (`contact`).
+  Use when a workflow starts you on a Renovate pull request or tells you one has a new head, when you fix or review a dependency update with findings for the thread that handles it, or when you set up a workspace to review a repository's updates. Covers setting up a workspace, the untrusted material and the read-only reader, assessing an update, the review verdict, merging through the merge workflow, fixing an update with findings and its review rounds, and escalating to an operator. Not for adopting, evaluating or pinning a dependency (`standards`), reviewing other pull requests (`review`), or reaching a person outside the thread (`contact`).
 ---
 
 The workflows in this repository start the agents that follow this skill, and their prompts point here. Renovate opens a pull request for each dependency update, and nothing merges one on green CI alone: its release notes are read first, as the `standards` skill's dependencies standard says. A workflow starts one thread for each Renovate pull request once its CI has finished, and messages that thread again whenever the pull request gets a new head. That thread is the **reviewer**: it assesses the update, and either merges it or hands it to a fixer.
+
+To turn this on in a workspace, or change which repositories it reviews, read [setting up a workspace](references/setup.md).
 
 | Role | Model | Started by | Does |
 |---|---|---|---|

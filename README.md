@@ -159,7 +159,7 @@ Mnemonic commits a project's memories to that project's branch of the `memory` r
 
 ## Dependency updates
 
-A workspace that lists repositories in `/workflows/local/dependency-updates.yml` reviews their Renovate pull requests. An agent reads each update's release notes before it merges, and a fixer takes any update with findings. Without the file, nothing runs.
+A workspace that lists repositories in `/workflows/local/dependency-updates.yml` reviews their Renovate pull requests. An agent reads each update's release notes before it merges, and a fixer takes any update with findings. Without the file, nothing runs. [Setting up a workspace](skills/dependency-updates/references/setup.md) has the steps and what to check first.
 
 ```yaml
 operator: <handle>              # the git operator the workflow registers for each thread
