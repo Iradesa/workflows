@@ -350,10 +350,13 @@ check "prints the same lines" is "$(cut -d= -f1 <<<"$out" | tr '\n' ' ')" "THREA
 # --- t3-thread-wait --result: an agent step's endings ------------------------------
 
 A=$(printf 'a%.0s' $(seq 40)) B=$(printf 'b%.0s' $(seq 40)) C=$(printf 'c%.0s' $(seq 40))
-# github: commit A on scratch/x and main, B on main only, pull request 12 from scratch/x at A
+# github: branches scratch/x and release/c++ at A, main at B, which descends from A; pull
+# request 12 from scratch/x at A
 github() {
-    printf '{"o/r": {"commits": {"%s": ["scratch/x", "main"], "%s": ["main"]}, "pulls": {"12": {"ref": "scratch/x", "sha": "%s"}}}}\n' \
-        "$A" "$B" "$A" >"$STUB_STATE/github.json"
+    jq -n --arg a "$A" --arg b "$B" '{"o/r": {
+        branches: {"scratch/x": $a, "release/c++": $a, main: $b},
+        commits: {($a): ["scratch/x", "release/c++", "main"], ($b): ["main"]},
+        pulls: {"12": {ref: "scratch/x", sha: $a}}}}' >"$STUB_STATE/github.json"
 }
 # result LINE: wait with --result for a thread whose reply ends with LINE
 result() {
@@ -368,33 +371,49 @@ fails() { # fails CASE LINE TEXT: --result fails on a reply ending with LINE, sa
 }
 
 new_case t3-result-ok
-line='RESULT: {"status":"pushed","commits":[{"repository":"o/r","sha":"'$A'","branch":"scratch/x"},{"repository":"o/r","sha":"'$B'"}],"pull_requests":[{"repository":"o/r","number":12,"branch":"scratch/x","sha":"'$A'"}],"note":"kept"}'
+line='RESULT: {"status":"pushed","commits":[{"repository":"o/r","sha":"'$A'","branch":"scratch/x"},{"repository":"o/r","sha":"'$A'","branch":"main"},{"repository":"o/r","sha":"'$A'","branch":"release/c++"},{"repository":"o/r","sha":"'$B'"}],"pull_requests":[{"repository":"o/r","number":12,"branch":"scratch/x","sha":"'$A'"}],"note":"kept"}'
 result "$line"
 check "a result whose claims hold passes" is "$rc" 0
 check "reports the thread as before" has "$out" "STATUS=completed"
 rf=$(sed -n 's/^RESULT_FILE=//p' <<<"$out")
 check "and the result object, in a file" is "$(jq -c . "$rf" 2>&1)" "$(jq -c . <<<"${line#RESULT: }")"
-check "after checking the commit is on its branch" logged gh.log "gh api repos/o/r/compare/$A...scratch/x --jq .status"
+check "after reading each branch named, by its exact ref" logged gh.log "gh api repos/o/r/git/ref/heads/scratch/x --jq .object.sha"
+check "a commit at the tip needs no compare" bash -c '! grep -q "compare/$1...$1" "$2"' _ "$A" "$STUB_STATE/gh.log"
+check "one behind it is compared with the tip" logged gh.log "gh api repos/o/r/compare/$A...$B --jq .status"
+check "a valid branch name with + is encoded" logged gh.log "gh api repos/o/r/git/ref/heads/release/c%2B%2B"
 check "the commit named without a branch exists" logged gh.log "gh api repos/o/r/commits/$B --jq .sha"
 check "and the pull request" logged gh.log "gh api repos/o/r/pulls/12"
-check "naming the repository for the gh shim" is "$(grep -c '^GH_REPO=o/r$' "$STUB_STATE/gh.log")" 3
+check "each read names the repository for the gh shim" \
+    is "$(grep -c '^GH_REPO=o/r$' "$STUB_STATE/gh.log")" "$(grep -c '^gh api ' "$STUB_STATE/gh.log")"
 
 fails t3-result-none 'All done.' "its last reply carries no result"
-fails t3-result-not-json 'RESULT: {oops' "its RESULT is not a JSON object"
-fails t3-result-not-object 'RESULT: [1]' "its RESULT is not a JSON object"
+fails t3-result-not-json 'RESULT: {oops' "its RESULT is not exactly one JSON object"
+fails t3-result-not-object 'RESULT: [1]' "its RESULT is not exactly one JSON object"
+fails t3-result-empty 'RESULT:' "its RESULT is not exactly one JSON object"
+fails t3-result-several 'RESULT: {"status":"failed","reason":"x"} {"status":"pushed"}' "its RESULT is not exactly one JSON object"
+fails t3-result-several-tight 'RESULT: {"status":"pushed"}{"status":"pushed"}' "its RESULT is not exactly one JSON object"
 fails t3-result-reported-failure 'RESULT: {"status":"failed","reason":"no operator was registered"}' \
     "the agent reported a failure: no operator was registered"
 check "and still names the result" bash -c 'jq -e ".reason" "$(sed -n "s/^RESULT_FILE=//p" <<<"$1")"' _ "$out"
 fails t3-result-commit-missing 'RESULT: {"commits":[{"repository":"o/r","sha":"'$C'","branch":"scratch/x"}]}' \
-    "GitHub has no such commit or branch"
+    "GitHub has no such commit"
 fails t3-result-commit-off-branch 'RESULT: {"commits":[{"repository":"o/r","sha":"'$B'","branch":"scratch/x"}]}' \
     "the branch does not hold it (diverged)"
 fails t3-result-branch-missing 'RESULT: {"commits":[{"repository":"o/r","sha":"'$A'","branch":"scratch/y"}]}' \
-    "GitHub has no such commit or branch"
+    "GitHub has no such branch"
+# A compare takes any revision as its head; the branch check must not
+fails t3-result-branch-is-sha 'RESULT: {"commits":[{"repository":"o/r","sha":"'$A'","branch":"'$A'"}]}' \
+    "GitHub has no such branch"
+fails t3-result-branch-invalid 'RESULT: {"commits":[{"repository":"o/r","sha":"'$A'","branch":"bad..name"}]}' \
+    "bad..name is not a branch name"
 fails t3-result-commit-no-branch 'RESULT: {"commits":[{"repository":"o/r","sha":"'$C'"}]}' "GitHub has no such commit"
-fails t3-result-commit-short 'RESULT: {"commits":[{"repository":"o/r","sha":"aaaaaaa"}]}' "not a repository, full sha and branch name"
-fails t3-result-commit-path 'RESULT: {"commits":[{"repository":"o/r/../x","sha":"'$A'"}]}' "not a repository, full sha and branch name"
+fails t3-result-commit-short 'RESULT: {"commits":[{"repository":"o/r","sha":"aaaaaaa"}]}' "not a repository and full sha"
+fails t3-result-commit-path 'RESULT: {"commits":[{"repository":"o/r/../x","sha":"'$A'"}]}' "not a repository and full sha"
+fails t3-result-commit-dots 'RESULT: {"commits":[{"repository":"o/..","sha":"'$A'"}]}' "not a repository and full sha"
 fails t3-result-commits-shape 'RESULT: {"commits":{"sha":"'$A'"}}' "must be lists of objects"
+fails t3-result-commits-false 'RESULT: {"commits":false}' "must be lists of objects"
+fails t3-result-commits-null 'RESULT: {"commits":null}' "must be lists of objects"
+fails t3-result-prs-false 'RESULT: {"pull_requests":false}' "must be lists of objects"
 fails t3-result-pr-missing 'RESULT: {"pull_requests":[{"repository":"o/r","number":13}]}' "GitHub has no such pull request"
 fails t3-result-pr-sha 'RESULT: {"pull_requests":[{"repository":"o/r","number":12,"sha":"'$B'"}]}' "its head is at $A"
 fails t3-result-pr-branch 'RESULT: {"pull_requests":[{"repository":"o/r","number":12,"branch":"main"}]}' "its head is scratch/x"
@@ -409,6 +428,26 @@ check "and says so" logged stderr "waits on a person: 1 pending request(s)"
 rm "$STUB_STATE/shows.$id"
 T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_STATUS=running STUB_T3_PENDING=1 run t3-thread-wait "$id"
 check "without --result it waits for the timeout, as before" logged stderr "still running after 1s"
+
+new_case t3-result-pending-completed
+started
+XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_PENDING=1 STUB_T3_REPLY='RESULT: {}' run t3-thread-wait --result "$id"
+check "a completed thread with a request still pending fails" is "$rc" 1
+check "and says so" logged stderr "waits on a person: 1 pending request(s)"
+
+# Each of the three kinds of GitHub read gets only what is left of the timeout
+for claim in 'commits":[{"repository":"o/r","sha":"'$B'"}]' \
+    'commits":[{"repository":"o/r","sha":"'$A'","branch":"main"}]' \
+    'pull_requests":[{"repository":"o/r","number":12}]'; do
+    new_case "t3-result-deadline-${claim%%\"*}-$(grep -c branch <<<"$claim")"
+    started; github
+    start=$EPOCHREALTIME
+    XDG_STATE_HOME="$STUB_STATE/xdg" T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_DELAY=3 STUB_T3_REPLY="RESULT: {\"$claim}" \
+        run t3-thread-wait --result "$id"
+    check "a GitHub read that outlasts the timeout fails" is "$rc" 1
+    check "and says so" logged stderr "ran out while GitHub was read"
+    check "at the timeout, not when the read ends" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 2) }'
+done
 
 new_case t3-result-late
 started

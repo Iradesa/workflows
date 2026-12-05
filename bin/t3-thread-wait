@@ -17,17 +17,24 @@
 # `t3 thread show` fails three times in a row.
 #
 # --result, for an agent step, reads the agent's result as well and ends on more:
-#   - a pending request (`pendingRequestCount` above zero): the thread waits on a person,
-#     and nobody watches an unattended run, so it fails then and not at the timeout;
-#   - no result: the reply's last non-blank line is not `RESULT: <json object>`;
+#   - a pending request (`pendingRequestCount` above zero), whatever the thread's status:
+#     the thread waits on a person, and nobody watches an unattended run, so it fails
+#     then and not at the timeout;
+#   - no result: the reply's last non-blank line is not `RESULT: ` and exactly one JSON
+#     object;
 #   - a reported failure: the result's `status` is `failed` (its `reason` says why);
 #   - a claim not on GitHub as reported, checked with `gh api` (GH_REPO names the
 #     repository, so the workspace's gh shim mints its App token for that owner):
 #       commits:       [{"repository": "owner/name", "sha": "<40 hex>", "branch": "<name>"?}]
-#                      the commit exists, and is on the branch when one is named
+#                      the commit exists, and is on the branch when one is named: the
+#                      branch `refs/heads/<name>` exists, and its tip is the commit or
+#                      descends from it
 #       pull_requests: [{"repository": "owner/name", "number": <n>, "branch"?, "sha"?}]
 #                      the pull request exists, and its head is that branch and sha
 #                      when they are named
+#     A list that is present must be a list of objects; an absent one is empty.
+#   - the timeout running out while the claims are checked: each GitHub read gets only
+#     what is left of it.
 # Any other field, and any other `status`, is the caller's. The result is the
 # `RESULT:` line, not `t3 thread start --output-schema`'s output: `t3 thread show` does
 # not return that. It is saved, as one line of JSON, to a file of its own beside the
@@ -56,15 +63,15 @@ while :; do
         && seen=$(jq -er '.thread.status' <<<"$shown"); then
         misses=0 status=$seen
         case $status in
-            completed) [ "$(now)" -lt "$deadline" ] && break ;;
             failed|interrupted|cancelled|rolled_back)
                 echo "thread $id ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
         esac
-        if $result; then
+        if $result; then  # before completion is accepted: a request can outlast the run
             pending=$(jq -r '.thread.pendingRequestCount // 0' <<<"$shown")
             [[ "$pending" =~ ^[0-9]+$ ]] && [ "$pending" -eq 0 ] \
                 || { echo "thread $id waits on a person: $pending pending request(s)" >&2; exit 1; }
         fi
+        [ "$status" = completed ] && [ "$(now)" -lt "$deadline" ] && break
     else
         misses=$((misses + 1))
         [ "$misses" -lt 3 ] || { echo "thread $id: t3 thread show failed $misses times in a row" >&2; exit 1; }
@@ -94,37 +101,60 @@ bad() { echo "thread $id: $*" >&2; print_result; exit 1; }
 last=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$reply" | tail -n 1)
 [[ "$last" == RESULT:* ]] || bad "its last reply carries no result: the last line is not RESULT: <json>"
 result_file=$(mktemp --suffix=.json "$dir/$id.result.XXXXXX")
-jq -ce 'if type == "object" then . else error("not an object") end' <<<"${last#RESULT:}" \
-    >"$result_file" 2>/dev/null || { rm -f "$result_file"; result_file=""; bad "its RESULT is not a JSON object"; }
+# Exactly one JSON value, and an object: not none, and not several in a row
+jq -cse 'if length == 1 and (.[0] | type) == "object" then .[0] else error("not one object") end' \
+    <<<"${last#RESULT:}" >"$result_file" 2>/dev/null \
+    || { rm -f "$result_file"; result_file=""; bad "its RESULT is not exactly one JSON object"; }
 if jq -e '.status == "failed"' "$result_file" >/dev/null; then
     bad "the agent reported a failure: $(jq -r '.reason // "no reason given"' "$result_file")"
 fi
-jq -e '[(.commits // []), (.pull_requests // [])] | all(type == "array" and all(type == "object"))' \
-    "$result_file" >/dev/null || bad "its commits and pull_requests must be lists of objects"
+jq -e '[("commits", "pull_requests") as $k | if has($k) then .[$k] | type == "array" and all(type == "object") else true end] | all' \
+    "$result_file" >/dev/null || bad "its commits and pull_requests, when present, must be lists of objects"
 
-repo_re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' sha_re='^[0-9a-f]{40}$' branch_re='^[A-Za-z0-9._/-]+$'
+# gh_api REPO PATH JQ: one GitHub read, given only what is left of the timeout; 124 when
+# none is left or it ran out
+gh_api() {
+    local left=$((deadline - $(now)))
+    [ "$left" -gt 0 ] || return 124
+    GH_REPO=$1 timeout "$(sec "$left")" gh api "$2" --jq "$3" </dev/null 2>&1
+}
+failed_read() { # failed_read STATUS CLAIM WHAT OUTPUT
+    [ "$1" -ne 124 ] || bad "it claims $2, and the timeout (${timeout}s) ran out while GitHub was read"
+    bad "it claims $2, and GitHub has $3: $4"
+}
+repo_ok() { [[ "$1" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && ! "$1" =~ (^|/)\.+(/|$) ]]; }
+sha_re='^[0-9a-f]{40}$'
 # Fields joined by the unit separator, which, unlike a tab, keeps an empty field
 while IFS=$'\x1f' read -r repo sha branch; do
     claim="commit $sha in $repo${branch:+ on $branch}"
-    [[ "$repo" =~ $repo_re && "$sha" =~ $sha_re ]] && { [ -z "$branch" ] || [[ "$branch" =~ $branch_re ]]; } \
-        || bad "it claims $claim, which is not a repository, full sha and branch name"
+    repo_ok "$repo" && [[ "$sha" =~ $sha_re ]] || bad "it claims $claim, which is not a repository and full sha"
     if [ -n "$branch" ]; then
-        # The commit is on the branch when the branch is the commit or ahead of it
-        seen=$(GH_REPO=$repo gh api "repos/$repo/compare/$sha...$branch" --jq .status </dev/null 2>&1) \
-            || bad "it claims $claim, and GitHub has no such commit or branch: $seen"
-        [[ "$seen" == identical || "$seen" == ahead ]] || bad "it claims $claim, and the branch does not hold it ($seen)"
+        # The branch itself, `refs/heads/<name>` and nothing else: a compare would take a
+        # tag or a bare sha as its head too
+        git check-ref-format "refs/heads/$branch" || bad "it claims $claim, and $branch is not a branch name"
+        path=$(jq -rn --arg b "$branch" '$b | split("/") | map(@uri) | join("/")')
+        rc=0; tip=$(gh_api "$repo" "repos/$repo/git/ref/heads/$path" '.object.sha') || rc=$?
+        [ "$rc" -eq 0 ] || failed_read "$rc" "$claim" "no such branch" "$tip"
+        [[ "$tip" =~ $sha_re ]] || bad "it claims $claim, and the branch's tip is not a commit: $tip"
+        if [ "$tip" != "$sha" ]; then  # on the branch when its tip descends from the commit
+            rc=0; seen=$(gh_api "$repo" "repos/$repo/compare/$sha...$tip" '.status') || rc=$?
+            [ "$rc" -eq 0 ] || failed_read "$rc" "$claim" "no such commit" "$seen"
+            [ "$seen" = ahead ] || bad "it claims $claim, and the branch does not hold it ($seen)"
+        fi
     else
-        seen=$(GH_REPO=$repo gh api "repos/$repo/commits/$sha" --jq .sha </dev/null 2>&1) && [ "$seen" = "$sha" ] \
-            || bad "it claims $claim, and GitHub has no such commit: $seen"
+        rc=0; seen=$(gh_api "$repo" "repos/$repo/commits/$sha" '.sha') || rc=$?
+        [ "$rc" -eq 0 ] || failed_read "$rc" "$claim" "no such commit" "$seen"
+        [ "$seen" = "$sha" ] || bad "it claims $claim, and GitHub has no such commit: $seen"
     fi
 done < <(jq -r '(.commits // [])[] | [.repository, .sha, .branch] | map(. // "" | tostring) | join("\u001f")' "$result_file")
 while IFS=$'\x1f' read -r repo number branch sha; do
     claim="pull request $repo#$number${branch:+ from $branch}${sha:+ at $sha}"
-    [[ "$repo" =~ $repo_re && "$number" =~ ^[1-9][0-9]*$ ]] || bad "it claims $claim, which is not a repository and number"
-    seen=$(GH_REPO=$repo gh api "repos/$repo/pulls/$number" --jq '[.head.ref, .head.sha] | join(" ")' </dev/null 2>&1) \
-        || bad "it claims $claim, and GitHub has no such pull request: $seen"
-    read -r head_ref head_sha <<<"$seen"
+    repo_ok "$repo" && [[ "$number" =~ ^[1-9][0-9]*$ ]] || bad "it claims $claim, which is not a repository and number"
+    rc=0; seen=$(gh_api "$repo" "repos/$repo/pulls/$number" '.head.ref + "\u001f" + .head.sha') || rc=$?
+    [ "$rc" -eq 0 ] || failed_read "$rc" "$claim" "no such pull request" "$seen"
+    IFS=$'\x1f' read -r head_ref head_sha <<<"$seen"
     [ -z "$branch" ] || [ "$branch" = "$head_ref" ] || bad "it claims $claim, and its head is $head_ref"
     [ -z "$sha" ] || [ "$sha" = "$head_sha" ] || bad "it claims $claim, and its head is at $head_sha"
 done < <(jq -r '(.pull_requests // [])[] | [.repository, .number, .branch, .sha] | map(. // "" | tostring) | join("\u001f")' "$result_file")
+[ "$(now)" -lt "$deadline" ] || bad "the timeout (${timeout}s) ran out while its result was checked"
 print_result

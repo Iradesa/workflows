@@ -4,10 +4,13 @@
 #                 STUB_GH_DISPATCH_FAIL is set
 #   run view:     in_progress until $STUB_STATE/run-done exists, then completed with
 #                 $STUB_GH_CONCLUSION [success]
-#   api:          the commits, compares and pull requests in $STUB_STATE/github.json,
-#                 {"owner/repo": {"commits": {SHA: [branch, ...]},
-#                                 "pulls": {"N": {"ref": branch, "sha": SHA}}}},
-#                 filtered by --jq; anything else there is not found
+#   api:          what $STUB_STATE/github.json holds, read as GitHub would, filtered
+#                 by --jq; anything else there is not found. STUB_GH_DELAY slows it.
+#                 {"owner/repo": {"branches": {NAME: TIP_SHA},
+#                                 "commits": {SHA: [each branch that holds it]},
+#                                 "pulls": {"N": {"ref": NAME, "sha": SHA}}}}
+#                 git/ref/heads/NAME takes NAME percent-encoded; a compare's head may be
+#                 a branch or a sha, as GitHub resolves any revision there
 set -euo pipefail
 printf 'gh %s\n' "$*" >>"$STUB_STATE/gh.log"
 case "$1 $2" in
@@ -27,7 +30,8 @@ case "$1 $2" in
         ;;
     api\ *)
         echo "GH_REPO=${GH_REPO:-}" >>"$STUB_STATE/gh.log"
-        path=$2 filter=.
+        sleep "${STUB_GH_DELAY:-0}"
+        path=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$2") filter=.
         [ "${3:-}" = --jq ] && filter=$4
         gh=$(cat "$STUB_STATE/github.json" 2>/dev/null || echo '{}')
         found=$(jq -c --arg p "$path" '
@@ -36,11 +40,15 @@ case "$1 $2" in
             | if $r == null then null
               elif $m.kind == "commits" then
                   if $r.commits[$m.rest] then {sha: $m.rest} else null end
+              elif $m.kind == "git" then
+                  ($m.rest | capture("^ref/heads/(?<b>.+)$") // null) as $g
+                  | if $g and ($r.branches[$g.b] // null) then {object: {sha: $r.branches[$g.b], type: "commit"}} else null end
               elif $m.kind == "compare" then
                   ($m.rest | capture("^(?<base>[^.]+)\\.\\.\\.(?<head>.+)$")) as $c
-                  | if ($r.commits[$c.base] | not)
-                       or ([$r.commits[] | .[]] | index($c.head) | not) then null
-                    elif ($r.commits[$c.base] | index($c.head)) then {status: "ahead"}
+                  | ($r.branches[$c.head] // (if $r.commits[$c.head] then $c.head else null end)) as $h
+                  | if ($r.commits[$c.base] | not) or $h == null then null
+                    elif $c.base == $h then {status: "identical"}
+                    elif ([$r.commits[$c.base][] | $r.branches[.]] | index($h)) then {status: "ahead"}
                     else {status: "diverged"} end
               elif $m.kind == "pulls" then
                   ($r.pulls[$m.rest] // null) | if . then {head: .} else null end
