@@ -33,7 +33,7 @@ def env(name, default):
 
 STANDARD = "standards/references/workspace.md"
 SKILL = "/workflows/main/skills/workspace-manager/references/standard.md"
-PROJECT = "/workflows/local"  # where Dagu failure triage threads open too
+PROJECT = "/workspace"  # the workspace's own project: the job is about the workspace, not one repository
 AGENT = ("claudeAgent", "claude-sonnet-5-5", "effort=high")
 # Until agents commit as their own GitHub App, the manager commits as this operator
 OPERATOR = env("WORKSPACE_MANAGER_OPERATOR", "boblangley")

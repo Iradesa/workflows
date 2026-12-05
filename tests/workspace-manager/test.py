@@ -83,9 +83,9 @@ out, calls = run(["standard"])
 s = starts(calls)
 check("never reconciled: starts one thread", out.returncode == 0 and len(s) == 1, out.stderr)
 check("never reconciled: asks for the whole standard", s and "never been reconciled" in s[0]["stdin"] and first in s[0]["stdin"])
-check("never reconciled: on Sonnet, in /workflows/local",
+check("never reconciled: on Sonnet, in the /workspace project",
       s and s[0]["args"][s[0]["args"].index("--model") + 1] == "claude-sonnet-5-5"
-      and s[0]["args"][s[0]["args"].index("--project") + 1] == "/workflows/local")
+      and s[0]["args"][s[0]["args"].index("--project") + 1] == "/workspace")
 reg = [c for c in calls if c["tool"] == "git-operator"]
 check("never reconciled: registers the operator for the new thread",
       reg and reg[0]["args"] == ["set", "someone"] and reg[0]["thread"] == "thread-1", calls)
