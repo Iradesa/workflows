@@ -11,7 +11,7 @@
 # skills clone (~/.local/share/skills/base) when it is a clean checkout of main,
 # builds the overlays and publishes the harness views. A skills push needs
 # nothing more.
-description: Pull and apply the dotfiles (chezmoi update) after a push to main of workspace-dotfiles or skills
+description: Pull and apply the dotfiles (chezmoi update) after a push to main of workspace-dotfiles or skills, then queue the workspace manager's standard check
 
 # Shared with workspace-update-ansible, so the two never run at once.
 queue: workspace-update
@@ -62,3 +62,12 @@ steps:
         exit 1
       fi
       chezmoi update --init
+  - name: workspace-standard
+    # The apply has fast-forwarded the skills copy, so the workspace manager can check
+    # whether the workspace standard changed. Its own workflow does the checking, so a
+    # failure there shows on that run and never fails the update.
+    depends: [chezmoi-update]
+    preconditions:
+      - condition: "${REF}"
+        expected: "refs/heads/main"
+    run: workspace-manager enqueue

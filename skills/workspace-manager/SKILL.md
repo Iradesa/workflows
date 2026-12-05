@@ -1,0 +1,23 @@
+---
+name: workspace-manager
+description: >
+  Use when a workflow starts you as a workspace's manager, on one of the manager's jobs, or when you add a job. Covers what the manager is, the rules every job follows, and the jobs: reconciling the workspace with the workspace standard. Not for setting up a workspace by hand (`standards` skill's workspace standard), or Dagu failure triage (its own command).
+---
+
+The workspace manager is not one thread. It is a kind of job: something triggers, and a workflow starts a thread in this workspace that reacts to it. `bin/workspace-manager` runs each job's trigger, and each job has a page here that the thread follows.
+
+| Job | Trigger | Page |
+|---|---|---|
+| Reconcile with the workspace standard | A push to skills that changes the workspace standard, and a daily check | [references/standard.md](references/standard.md) |
+
+## Every job
+
+- **The workflow registered your git operator.** Commit and push with plain `git`. Never register another handle.
+- **One thread at a time per job.** The workflow starts no other thread for the job while yours is open, so finish: record what the page says to record, then settle the thread.
+- **Report to the workspace's Discord forum** what you changed, as the `contact` skill says: one post per run, tagged for its subject, that stands alone for a reader who has not seen this thread. Mention the operator the workflow registered when you need an answer.
+- **Ask in that post what only a person can decide,** and end your turn. A reply wakes the thread. The workflow sends one notification when a thread has been open for a day.
+- **Put what you create in the ledger,** such as a worktree, and clean it up before you settle.
+
+## Adding a job
+
+Add a command to `bin/workspace-manager` for its trigger, a page here for its thread, a row in the table above, and tests in `tests/workspace-manager/`. Keep the trigger cheap: decide in the script, without an agent, whether there is anything to react to.

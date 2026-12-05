@@ -1,0 +1,18 @@
+# Reconciles this workspace with the workspace standard, standards/references/workspace.md
+# in skills: after each push to skills (workspace-update-dotfiles queues it) and once a day,
+# for a push that was missed. When the file has not changed since the workspace was last
+# reconciled with it, it stops without starting an agent. Otherwise it starts one thread to
+# reconcile it. See skills/workspace-manager and bin/workspace-manager.
+description: Reconcile this workspace with the workspace standard when the standard changes
+
+schedule: "43 6 * * *"
+catchup_window: ""
+timeout_sec: 300
+
+steps:
+  - name: standard
+    run: workspace-manager standard
+
+handler_on:
+  failure:
+    run: notify-send --title "workspace-manager failed" --priority high --message "Checking this workspace against the workspace standard failed (Dagu run ${DAG_RUN_ID}). See the run's log."

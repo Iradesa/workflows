@@ -1,0 +1,264 @@
+#!/usr/bin/env -S python3 -I
+"""The workspace manager's jobs. Each job is a trigger and a thread that reacts to it;
+skills/workspace-manager describes the jobs for the threads.
+
+Job "standard": keeps this workspace reconciled with the workspace standard, the file
+standards/references/workspace.md in the skills copy every workspace keeps current.
+
+  workspace-manager standard            start a thread when the standard changed since the
+                                        workspace was last reconciled with it, or it never was
+  workspace-manager reconciled <commit> for that thread: record the skills commit it reconciled with
+  workspace-manager enqueue             queue the standard job's workflow (after a skills push)
+  workspace-manager status              print the job's state
+
+One thread at a time: while one is open, `standard` starts no other. It is done when it
+records the commit it was given, or an operator settles or archives it. A thread open for a
+day sends one notification.
+
+Environment, for tests: WORKSPACE_MANAGER_SKILLS (the skills copy), WORKSPACE_MANAGER_STATE,
+WORKSPACE_MANAGER_OPERATOR, WORKSPACE_MANAGER_STANDARD_DAG.
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+
+def env(name, default):
+    return os.environ.get(name) or default
+
+
+STANDARD = "standards/references/workspace.md"
+SKILL = "/workflows/main/skills/workspace-manager/references/standard.md"
+PROJECT = "/workflows/local"  # where Dagu failure triage threads open too
+AGENT = ("claudeAgent", "claude-sonnet-5-5", "effort=high")
+# Until agents commit as their own GitHub App, the manager commits as this operator
+OPERATOR = env("WORKSPACE_MANAGER_OPERATOR", "boblangley")
+STALE = 24 * 3600
+GONE = "is no longer available"  # what `t3 thread show` says of a thread T3 does not have
+
+
+class Fail(Exception):
+    pass
+
+
+def log(msg):
+    print(msg, file=sys.stderr)
+
+
+def skills():
+    return env("WORKSPACE_MANAGER_SKILLS", os.path.expanduser("~/.local/share/skills/base"))
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", skills(), *args], capture_output=True, text=True)
+
+
+def state_path():
+    base = env("WORKSPACE_MANAGER_STATE", os.path.join(
+        env("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "workspace-manager"))
+    os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "standard.json")
+
+
+def load():
+    try:
+        with open(state_path()) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save(state):
+    path = state_path()
+    with open(path + ".tmp", "w") as f:
+        json.dump(state, f, indent=2)
+    os.replace(path + ".tmp", path)
+
+
+def drop_thread(state):
+    for key in ("thread", "launch", "target", "started", "alerted"):
+        state.pop(key, None)
+
+
+def t3_thread(thread_id):
+    """The thread as T3 has it, or None when T3 no longer has it. Any other failure, such as
+    T3 being down, fails the run and keeps the thread."""
+    out = subprocess.run(["t3", "thread", "show", thread_id, "--messages", "0", "--json"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        if GONE in out.stdout + out.stderr:
+            return None
+        raise Fail(f"t3 thread show {thread_id}: {(out.stdout + out.stderr).strip() or out.returncode}")
+    data = json.loads(out.stdout)
+    return data.get("thread", data)
+
+
+def t3_threads_titled(title):
+    out = subprocess.run(["t3", "thread", "list", "--project", PROJECT, "--json"], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"t3 thread list: {(out.stdout + out.stderr).strip() or out.returncode}")
+    data = json.loads(out.stdout)
+    threads = data.get("threads", []) if isinstance(data, dict) else data
+    return [t.get("threadId") or t.get("id") for t in threads if t.get("title") == title]
+
+
+def register_operator(thread_id):
+    """As the workflow, not the agent: an agent never registers a handle it reads in its prompt."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_OPERATOR", "GIT_CONFIG"))}
+    e["T3CODE_THREAD_ID"] = thread_id
+    tool = env("WORKSPACE_MANAGER_GIT_OPERATOR", os.path.expanduser("~/.local/bin/git-operator"))
+    out = subprocess.run([tool, "set", OPERATOR], capture_output=True, text=True, env=e)
+    if out.returncode != 0:
+        raise Fail(f"git operator set {OPERATOR} for {thread_id}: {(out.stdout + out.stderr).strip()}")
+
+
+def notify(title, message):
+    subprocess.run(["notify-send", "--title", title, "--priority", "high", "--message", message])
+
+
+def message(base, target):
+    run = f"{env('DAG_NAME', 'workspace-manager')}/{env('DAG_RUN_ID', 'manual')}"
+    since = (f"It was last reconciled at skills commit {base}: reconcile it with the changes to the "
+             f"standard since then." if base else
+             "It has never been reconciled: read the whole standard and reconcile it.")
+    return (f"Started by Dagu run {run}. You are this workspace's manager, on the job that keeps it "
+            f"reconciled with the workspace standard, `{STANDARD}` in the skills copy at {skills()}. "
+            f"{since} Reconcile it with skills commit {target}.\n\n"
+            f"Read and follow {SKILL}. This workflow registered your git operator. When you are done, "
+            f"run `/workflows/main/bin/workspace-manager reconciled {target}`.\n")
+
+
+def thread_open(state):
+    """True while the thread started for the standard still has it, after tidying a thread
+    that is done, gone, or whose launch lost its answer."""
+    if state.get("launch") and not state.get("thread"):
+        found = t3_threads_titled(state["launch"])
+        if len(found) > 1:
+            raise Fail(f"{len(found)} threads titled {state['launch']!r}; settle the extra ones")
+        if not found:
+            drop_thread(state)  # the launch never started one: start again
+            save(state)
+            return False
+        state["thread"] = found[0]
+        save(state)
+        register_operator(found[0])
+        print(f"adopted thread {found[0]} from a launch whose answer was lost")
+    if not state.get("thread"):
+        return False
+    if state.get("reconciled") == state.get("target"):
+        drop_thread(state)
+        save(state)
+        return False
+    thread = t3_thread(state["thread"])
+    if thread is None or thread.get("settled") or thread.get("archived"):
+        print(f"thread {state['thread']} was {'lost' if thread is None else 'settled or archived'} "
+              f"before it recorded {state['target'][:12]}; starting again")
+        drop_thread(state)
+        save(state)
+        return False
+    print(f"thread {state['thread']} is still reconciling with {state['target'][:12]}")
+    if time.time() - state.get("started", time.time()) > STALE and not state.get("alerted"):
+        notify("Workspace manager waiting",
+               f"The thread reconciling this workspace with the workspace standard ({state['thread']}) "
+               f"has been open for a day. It may be waiting for an answer.")
+        state["alerted"] = True
+        save(state)
+    return True
+
+
+def standard():
+    with open(state_path() + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load()
+        if thread_open(state):
+            return 0
+        out = git("rev-parse", "--verify", "main^{commit}")
+        if out.returncode != 0:
+            raise Fail(f"no main branch in the skills copy {skills()}: {out.stderr.strip()}")
+        target = out.stdout.strip()
+        base = state.get("reconciled")
+        if base and git("merge-base", "--is-ancestor", base, target).returncode != 0:
+            log(f"reconciled commit {base[:12]} is not in main's history; reading the whole standard")
+            base = None
+        if base == target:
+            print(f"reconciled with {target[:12]}, the current standard")
+            return 0
+        if base and git("diff", "--quiet", base, target, "--", STANDARD).returncode == 0:
+            state["reconciled"] = target
+            save(state)
+            print(f"the standard is unchanged since {base[:12]}; recorded {target[:12]}")
+            return 0
+        title = f"Workspace standard: {target[:7]} ({uuid.uuid4().hex[:6]})"
+        # Recorded before the launch, so a launch whose answer is lost is found by its title
+        state.update(launch=title, target=target, started=time.time())
+        save(state)
+        provider, model, option = AGENT
+        out = subprocess.run(
+            ["t3-thread-start", "--project", PROJECT, "--title", title, "--provider", provider,
+             "--model", model, "--option", option, "--no-reuse-by-title", "--message", "-"],
+            input=message(base, target), capture_output=True, text=True)
+        fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+        if out.returncode != 0 or not fields.get("THREAD_ID"):
+            raise Fail(f"t3-thread-start: {(out.stdout + out.stderr).strip() or 'printed no thread'}")
+        state.pop("launch")
+        state["thread"] = fields["THREAD_ID"]
+        save(state)
+        register_operator(state["thread"])
+        print(f"thread {state['thread']} reconciles with {target[:12]} {fields.get('LINK', '')}")
+        return 0
+
+
+def reconciled(commit):
+    with open(state_path() + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load()
+        out = git("rev-parse", "--verify", f"{commit}^{{commit}}")
+        if out.returncode != 0:
+            raise Fail(f"{commit} is not a commit in the skills copy {skills()}")
+        commit = out.stdout.strip()
+        if commit != state.get("target"):
+            raise Fail(f"{commit[:12]} is not the commit this job was started for "
+                       f"({(state.get('target') or 'none')[:12]})")
+        state["reconciled"] = commit
+        drop_thread(state)
+        save(state)
+        print(f"recorded: this workspace is reconciled with the standard at {commit[:12]}")
+        return 0
+
+
+def enqueue():
+    dag = env("WORKSPACE_MANAGER_STANDARD_DAG", "/workflows/local/dags/_standard/standard-workspace-manager.yml")
+    if not os.path.exists(dag):
+        print(f"{dag} is not installed yet; the workspace-standard job installs it")
+        return 0
+    out = subprocess.run(["dagu", "enqueue", "--config", "/etc/dagu/config.yml", dag], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"dagu enqueue {dag}: {(out.stdout + out.stderr).strip()}")
+    print(f"queued {dag}")
+    return 0
+
+
+def main(argv):
+    try:
+        if argv == ["standard"]:
+            return standard()
+        if len(argv) == 2 and argv[0] == "reconciled":
+            return reconciled(argv[1])
+        if argv == ["enqueue"]:
+            return enqueue()
+        if argv == ["status"]:
+            print(json.dumps(load(), indent=2))
+            return 0
+        print(__doc__, file=sys.stderr)
+        return 2
+    except Fail as e:
+        log(f"workspace-manager: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -178,3 +178,13 @@ Map each repository to the T3 project that holds its checkout, so its reviewer o
 [skills/dependency-updates](skills/dependency-updates/SKILL.md) is what the agents follow.
 
 Run `tests/dependency-updates/test.py` to exercise the event filter, the handle runs and their failures, the catch-up and every merge refusal, with `gh`, Dagu, T3 and `git-operator` stubbed.
+
+## Workspace manager
+
+The workspace manager is a kind of job, not one thread: something triggers, and a workflow starts a thread in the workspace that reacts. [`bin/workspace-manager`](bin/workspace-manager) runs the triggers, and [skills/workspace-manager](skills/workspace-manager/SKILL.md) is what the threads follow. Its one job so far keeps each workspace reconciled with the workspace standard, `standards/references/workspace.md` in skills. Every workspace runs it, with no setup.
+
+- [`workspace-update-dotfiles`](sub-dags/workspace-update-dotfiles.yml) queues [`standard-workspace-manager`](standard/standard-workspace-manager.yml) after each push it applies, and that workflow also runs daily. It runs `workspace-manager standard`, which compares the standard in the skills copy (`~/.local/share/skills/base`) with the commit the workspace was last reconciled with. When the file has not changed, it records the new commit and starts nothing.
+- When the file changed, or the workspace was never reconciled, it starts a thread in the `/workflows/local` project on `claude-sonnet-5-5`, and registers the manager's operator for it (`boblangley`, until agents commit as their own App). The thread reconciles the workspace, commits straight to its `workspace/<name>` branch, reports what it changed to the workspace's Discord forum, and runs `workspace-manager reconciled <commit>`.
+- One thread runs at a time. While it is open, no other starts; it is done when it records its commit, or an operator settles or archives it. A thread open for a day sends one notification. The title ends with an attempt ID recorded before the launch, so a launch whose answer was lost is adopted, not started twice.
+
+`workspace-manager status` prints the job's state, kept in `~/.local/state/workspace-manager/standard.json`. Run `tests/workspace-manager/test.py` to exercise it against a scratch skills repository, with T3, `git-operator`, `notify-send` and Dagu stubbed.
