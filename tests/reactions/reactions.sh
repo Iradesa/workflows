@@ -235,10 +235,15 @@ for h in tester other; do
         >"$op_home/.config/git/operators/$h"
 done
 # Logs each registration to the case's events.log, beside the t3 stub's start and send
+# STUB_GIT_OPERATOR_PAUSE=N holds a registration N seconds after it is made;
+# STUB_GIT_OPERATOR_FAIL_SET fails one without making it
 cat >"$scratch/git-operator" <<EOT
 #!/usr/bin/env bash
 echo "register \${T3CODE_THREAD_ID:-} \$*" >>"\$STUB_STATE/events.log"
-exec "$real_git_operator" "\$@"
+if [ "\$1" = set ] && [ -n "\${STUB_GIT_OPERATOR_FAIL_SET:-}" ]; then echo "git operator: failed (fixture)" >&2; exit 1; fi
+rc=0; "$real_git_operator" "\$@" || rc=\$?
+if [ "\$1" = set ] && [ -n "\${STUB_GIT_OPERATOR_PAUSE:-}" ]; then sleep "\$STUB_GIT_OPERATOR_PAUSE"; fi
+exit \$rc
 EOT
 chmod +x "$scratch/git-operator"
 # as_dagu COMMAND...: as a Dagu step, with Dagu's automation identity in the environment
@@ -273,7 +278,9 @@ make_repo
 run as_dagu t3-thread-start --project /p --title "op" --operator tester --message "Push it."
 check "exits 0" is "$rc" 0
 check "registers the operator for the new thread" is "$(registered thread-0)" tester
-check "as soon as it starts" is "$(cat "$STUB_STATE/events.log")" $'start thread-0\nregister thread-0 show\nregister thread-0 set tester'
+# The registration's own steps, without the reads of the current one
+events() { grep -v ' show$' "$STUB_STATE/events.log"; }
+check "as soon as it starts" is "$(events)" $'start thread-0\nregister thread-0 set tester'
 check "and tells the agent to wait for it" has "$(cat "$STUB_STATE/start.message")" \
     "this workflow registers tester as this thread's operator"
 check "before its first git command" has "$(cat "$STUB_STATE/start.message")" 'Before your first git command, run `git operator`'
@@ -312,8 +319,8 @@ new_case t3-start-operator-reuse
 as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/null
 run as_dagu t3-thread-start --project /p --title "same" --operator tester --send-message-if-exists --message "Again."
 check "a reused thread passes" is "$rc" 0
-check "registered before the message is sent to it" is "$(cat "$STUB_STATE/events.log")" \
-    $'start thread-0\nregister thread-0 show\nregister thread-0 set tester\nsend thread-0'
+check "registered before the message is sent to it" is "$(events)" \
+    $'start thread-0\nregister thread-0 set tester\nsend thread-0'
 check "with the operator" is "$(registered thread-0)" tester
 
 new_case t3-start-operator-taken
@@ -361,6 +368,67 @@ run as_dagu t3-thread-start --project /p --title same --send-message-if-exists -
 check "a thread registered by hand is reused with no operator named, as on main" is "$rc" 0
 check "and sent to" logged events.log "send thread-0"
 check "with its registration left alone" is "$(registered thread-0)" other
+
+# Ownership is decided under one lock per thread id, the record written first (round 6)
+new_case t3-start-concurrent-by-id
+as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/null
+# A reuses by title and registers, held 1 s after its registration; B addresses the same
+# thread by id under another title, with no operator, while A holds it
+STUB_GIT_OPERATOR_PAUSE=1 as_dagu t3-thread-start --project /p --title same --operator tester \
+    --send-message-if-exists --message "From A." >"$STUB_STATE/a.out" 2>"$STUB_STATE/a.err" &
+a=$!
+for _ in $(seq 50); do grep -q 'set tester' "$STUB_STATE/events.log" 2>/dev/null && break; sleep 0.05; done
+run as_dagu t3-thread-start --project /p --title other --thread-id thread-0 --no-thread-id-fallback \
+    --send-message-if-exists --message "From B."
+wait "$a"; a_rc=$?
+check "the call naming the operator succeeds" is "$a_rc" 0
+check "the other call, by id under another title, waits for it and fails" is "$rc" 1
+check "saying the thread is a workflow's" logged stderr "was registered for tester by a workflow"
+check "so only the first call's message is sent" is "$(grep -c '^send' "$STUB_STATE/events.log")" 1
+check "and it is the first call's" has "$(cat "$STUB_STATE/send.message")" "From A."
+
+new_case t3-start-record-unwritable
+as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/null
+mkdir -p "$STUB_STATE/xdg/t3-thread-start"
+: >"$STUB_STATE/xdg/t3-thread-start/operators"  # a file where the record's folder goes
+run as_dagu t3-thread-start --project /p --title same --operator tester --send-message-if-exists --message "Again."
+check "a record that cannot be written fails the call" is "$rc" 1
+check "and says so" logged stderr "could not record the operator"
+check "before it registers" is "$(registered thread-0)" ""
+check "or sends" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
+
+new_case t3-start-registration-interrupted
+as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/null
+STUB_GIT_OPERATOR_FAIL_SET=1 run as_dagu t3-thread-start --project /p --title same --operator tester \
+    --send-message-if-exists --message "Again."
+check "a registration that fails fails the call" is "$rc" 1
+check "with nothing sent" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
+run as_dagu t3-thread-start --project /p --title same --send-message-if-exists --message "Unconfigured."
+check "the thread stays the workflow's: a call naming no operator fails (closed)" is "$rc" 1
+check "and sends nothing" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
+run as_dagu t3-thread-start --project /p --title same --operator tester --send-message-if-exists --message "Retry."
+check "a call naming the operator completes the registration" is "$rc" 0
+check "and sends" logged events.log "send thread-0"
+check "as that operator" is "$(registered thread-0)" tester
+
+# A record the registration no longer matches is stale, from a change by hand: cleared,
+# and the thread reused as on main
+registry() { echo "$STUB_STATE/xdg/git-operators/threads/$1"; }
+new_case t3-start-record-stale-removed
+as_dagu t3-thread-start --project /p --title "same" --operator tester --message "First." >/dev/null
+rm "$(registry thread-0)"
+run as_dagu t3-thread-start --project /p --title same --send-message-if-exists --message "Again."
+check "after the registration was removed by hand, the thread is reused as on main" is "$rc" 0
+check "and sent to" logged events.log "send thread-0"
+check "and the stale record is gone" bash -c '[ -z "$(ls -A "$1" 2>/dev/null)" ]' _ "$STUB_STATE/xdg/t3-thread-start/operators"
+
+new_case t3-start-record-stale-reassigned
+as_dagu t3-thread-start --project /p --title "same" --operator tester --message "First." >/dev/null
+as_thread thread-0 "$real_git_operator" set --replace other >/dev/null
+run as_dagu t3-thread-start --project /p --title same --send-message-if-exists --message "Again."
+check "after the thread was given to another operator by hand, it is reused as on main" is "$rc" 0
+check "and sent to" logged events.log "send thread-0"
+check "with that registration kept" is "$(registered thread-0)" other
 
 new_case t3-start-schema
 printf '{"type": "object", "required": ["status"],\n "properties": {"status": {"type": "string"}}}\n' >"$STUB_STATE/schema.json"

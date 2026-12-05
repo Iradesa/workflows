@@ -11,9 +11,12 @@ Supports:
   threads start with no Git operator registration,
 - registering the operator a workflow names (`--operator`) for the thread, as the
   workflow and never the agent; without it the thread has no operator and the git shim
-  refuses its commits and pushes. Each registration it makes is recorded, and a thread it
-  registered is never reused by a call naming another operator or none: that call fails
-  before sending anything. A thread registered by hand is reused as before,
+  refuses its commits and pushes. Each registration it makes is recorded, before it is
+  made, under a lock per thread id held from the ownership check through the send. A
+  thread it registered is never reused by a call naming another operator or none: that
+  call fails before sending anything. An interrupted registration leaves the thread the
+  workflow's; a record the registration no longer matches (changed by hand) is cleared.
+  A thread registered by hand is reused as before,
 - an output schema (`--output-schema`), passed to `t3 thread start`, with the agent
   asked for the same object as its last line (`RESULT: <json>`), which
   `t3-thread-wait --result` reads: `t3 thread show` does not return the schema output.
@@ -262,19 +265,50 @@ def state_dir() -> str:
 
 
 def operator_record(thread_id: str) -> str:
-    """Where this helper records the operator it registered for a thread. A registration
+    """Where this helper records the operator a workflow owns a thread for. A registration
     made any other way, such as by hand, has no record."""
     digest = hashlib.sha256(thread_id.encode()).hexdigest()
     return os.path.join(state_dir(), "operators", digest)
 
 
-def recorded_operator(thread_id: str) -> str | None:
+def thread_lock(thread_id: str):
+    """An exclusive lock per thread id, held from the ownership check through the send, so
+    two calls addressing one thread, under any titles, take turns."""
+    lock_dir = os.path.join(state_dir(), "threads")
+    os.makedirs(lock_dir, exist_ok=True)
+    f = open(os.path.join(lock_dir, hashlib.sha256(thread_id.encode()).hexdigest() + ".lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def read_record(thread_id: str) -> tuple[str, str] | None:
+    """The recorded operator and the record's state: `pending` from just before the
+    registration, `registered` once it is made. A record from before the state was kept
+    has none, and reads as `registered`."""
     try:
         with open(operator_record(thread_id), encoding="utf-8") as f:
-            recorded_thread, handle = f.read().rstrip("\n").split("\t", 1)
-    except (OSError, ValueError):
+            fields = f.read().rstrip("\n").split("\t")
+    except OSError:
         return None
-    return handle if recorded_thread == thread_id else None
+    if len(fields) < 2 or fields[0] != thread_id or not fields[1]:
+        return None
+    return fields[1], (fields[2] if len(fields) > 2 else "registered")
+
+
+def write_record(thread_id: str, handle: str, state: str) -> None:
+    path = operator_record(thread_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{thread_id}\t{handle}\t{state}\n")
+    os.replace(tmp, path)
+
+
+def clear_record(thread_id: str) -> None:
+    try:
+        os.remove(operator_record(thread_id))
+    except FileNotFoundError:
+        pass
 
 
 def git_operator_env(thread_id: str) -> dict[str, str]:
@@ -290,35 +324,66 @@ def git_operator_env(thread_id: str) -> dict[str, str]:
     return env
 
 
+def current_operator(thread_id: str, *, timeout: float) -> str:
+    """The operator the shim has registered for the thread now, or "" for none."""
+    proc = subprocess.run([git_operator_tool(), "show"], text=True, capture_output=True,
+                          env=git_operator_env(thread_id), timeout=timeout, check=False)
+    if proc.returncode == 0:
+        return proc.stdout.strip()
+    if proc.returncode == 1:  # none registered
+        return ""
+    raise RuntimeError(f"git operator show for thread {thread_id} failed: "
+                       f"{(proc.stderr or proc.stdout).strip() or proc.returncode}")
+
+
+def workflow_owner(thread_id: str, *, timeout: float) -> str | None:
+    """Under the thread's lock: the operator a workflow owns the thread for, or None. The
+    record is reconciled with the registration the shim reports now:
+    - the same operator: owned (a `pending` record catches up);
+    - none, while the record is `pending`: a registration that was interrupted or failed,
+      so still owned, failing closed;
+    - none or another operator otherwise: changed by hand since, so the record is stale,
+      and is cleared."""
+    record = read_record(thread_id)
+    if record is None:
+        return None
+    handle, state = record
+    now = current_operator(thread_id, timeout=timeout)
+    if now == handle:
+        if state != "registered":
+            write_record(thread_id, handle, "registered")
+        return handle
+    if not now and state == "pending":
+        return handle
+    clear_record(thread_id)
+    return None
+
+
 def register_operator(thread_id: str, handle: str, *, timeout: float) -> None:
-    """Register `handle` for the thread, as the workflow: the agent never registers one.
-    Calls git-operator directly, which refuses a thread already registered to someone
-    else. A registration this call makes is recorded, so that a later reuse of the thread
-    can tell it from one made by hand."""
-    env = git_operator_env(thread_id)
-    shown = subprocess.run([git_operator_tool(), "show"], text=True, capture_output=True,
-                           env=env, timeout=timeout, check=False)
-    already = shown.stdout.strip() if shown.returncode == 0 else ""
-    proc = subprocess.run(
-        [git_operator_tool(), "set", handle],
-        text=True,
-        capture_output=True,
-        env=env,
-        timeout=timeout,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"git operator set {handle} for thread {thread_id} failed: "
-            f"{(proc.stderr or proc.stdout).strip() or proc.returncode}"
+    """Under the thread's lock: register `handle` for the thread, as the workflow: the
+    agent never registers one. Calls git-operator directly, which refuses a thread already
+    registered to someone else. The record is written first, as `pending`, so a
+    registration that is interrupted or fails leaves the thread owned, never manual; a
+    record that cannot be written stops the call before it registers."""
+    now = current_operator(thread_id, timeout=timeout)
+    if now != handle:
+        if not now:
+            write_record(thread_id, handle, "pending")
+        proc = subprocess.run(
+            [git_operator_tool(), "set", handle],
+            text=True,
+            capture_output=True,
+            env=git_operator_env(thread_id),
+            timeout=timeout,
+            check=False,
         )
-    if not already:  # registered here, by this helper
-        path = operator_record(thread_id)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(f"{thread_id}\t{handle}\n")
-        os.replace(tmp, path)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"git operator set {handle} for thread {thread_id} failed: "
+                f"{(proc.stderr or proc.stdout).strip() or proc.returncode}"
+            )
+    if read_record(thread_id):
+        write_record(thread_id, handle, "registered")
 
 
 def load_schema(path: str) -> tuple[str, str]:
@@ -464,16 +529,26 @@ def main(argv: list[str]) -> int:
 
     def register(thread_id: str) -> None:
         if args.operator:
-            register_operator(thread_id, args.operator, timeout=args.timeout)
+            try:
+                register_operator(thread_id, args.operator, timeout=args.timeout)
+            except OSError as exc:  # the record could not be written
+                raise RuntimeError(f"could not record the operator for thread {thread_id}: {exc}") from exc
     # Two callers with the same title (concurrent Dagu runs, say) would both find no
     # thread and both start one: hold a lock per title from the lookup to the start.
     # Per title alone, since one caller may name the project by path and another by id.
     held = title_lock(args.title)  # released when the process exits
 
     def handle_reused(existing_thread: dict[str, Any], reused_by: str) -> int:
+        with thread_lock(existing_thread["threadId"]):
+            return reuse(existing_thread, reused_by)
+
+    def reuse(existing_thread: dict[str, Any], reused_by: str) -> int:
         # A workflow's operator is its own authorization: a thread this helper registered
         # for one is not handed, with that operator, to a call that names another or none
-        recorded = recorded_operator(existing_thread["threadId"])
+        try:
+            recorded = workflow_owner(existing_thread["threadId"], timeout=args.timeout)
+        except OSError as exc:
+            raise RuntimeError(f"could not read the operator record of thread {existing_thread['threadId']}: {exc}") from exc
         if recorded and recorded != args.operator:
             print(
                 f"t3-thread-start: thread {existing_thread['threadId']} was registered for "
@@ -559,7 +634,8 @@ def main(argv: list[str]) -> int:
                 if norm["threadId"]:
                     # First, as the agent is already running
                     try:
-                        register(norm["threadId"])
+                        with thread_lock(norm["threadId"]):
+                            register(norm["threadId"])
                     except (subprocess.TimeoutExpired, RuntimeError) as exc:
                         print(f"t3-thread-start: started {norm['threadId']}, but {exc}", file=sys.stderr)
                         return 1
@@ -590,7 +666,8 @@ def main(argv: list[str]) -> int:
         reconciled = find_open_by_title(threads_after, args.title)
         if reconciled:
             try:
-                register(reconciled["threadId"])
+                with thread_lock(reconciled["threadId"]):
+                    register(reconciled["threadId"])
             except (subprocess.TimeoutExpired, RuntimeError) as exc:
                 print(f"t3-thread-start: started {reconciled['threadId']}, but {exc}", file=sys.stderr)
                 return 1
