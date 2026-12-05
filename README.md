@@ -106,8 +106,61 @@ Test: `tests/fork-sync/sync.sh` dry-runs the DAG for the precondition, then runs
 Two shared commands live in `bin/` and are wrapped by matching sub-DAGs in `sub-dags/` so both normal workflows and out-of-band handlers share one implementation:
 
 - **`bin/notify-send` / `sub-dags/notify.yml`:** sends an `ntfy` alert using `NTFY_TOPIC` or an on-demand OpenBao/Wyrwood read (`kv/workspace/ntfy`, field `topic`) without printing the topic.
-- **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses a local T3 Code thread with a fixed automation banner, model options (`--option`), reuse by stored ID or exact unsettled title, post-timeout reconciliation, and stripped Git operator environment variables. A lock per title keeps concurrent callers from starting two threads. Prints `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
-- **`bin/t3-thread-wait` / `sub-dags/t3-thread-wait.yml`:** waits for a thread's run to end. Fails when it ended failed, interrupted, cancelled or rolled back, when it is still idle, pending, running or waiting at the timeout, or when `t3 thread show` fails three times in a row. Prints `STATUS`, `CREATED_AT` and `REPLY_FILE`, a file holding its latest message, so Dagu never trims or expands the reply.
+- **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses a local T3 Code thread with a fixed automation banner, model options (`--option`), reuse by stored ID or exact unsettled title, post-timeout reconciliation, and stripped Git operator environment variables. A lock per title keeps concurrent callers from starting two threads. A thread has no Git operator unless `--operator` (`THREAD_OPERATOR`) names one, and `--output-schema` (`OUTPUT_SCHEMA`) asks for a result: see [Agent steps](#agent-steps). Prints `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
+- **`bin/t3-thread-wait` / `sub-dags/t3-thread-wait.yml`:** waits for a thread's run to end. Fails when it ended failed, interrupted, cancelled or rolled back, when it is still idle, pending, running or waiting at the timeout, or when `t3 thread show` fails three times in a row. Prints `STATUS`, `CREATED_AT` and `REPLY_FILE`, a file holding its latest message, so Dagu never trims or expands the reply. `--result` (`READ_RESULT: "true"`) also reads and checks the agent's result: see [Agent steps](#agent-steps).
+- **`bin/as-operator`:** runs a workflow step's command with its git commits and pushes made as the operator the workflow's configuration names, in place of the automation App: see [Agent steps](#agent-steps).
+
+### Agent steps
+
+A workflow runs an agent step by starting a thread with `t3-thread-start` and waiting for it with `t3-thread-wait`. Whom the work acts as is the workflow's configuration: the operator who reviewed and merged it named their handle there, and that is their authorization for the work it starts. An agent never registers an operator itself.
+
+- **Commits and pushes from the thread.** `THREAD_OPERATOR: <handle>` registers that operator for the new thread, with `git-operator` and without Dagu's automation identity, which the git shim refuses inside a thread. T3 Code starts a thread's run as it creates it, so the registration lands a moment after the agent starts: the prompt tells it to wait until `git operator` names the operator before its first git command. A reused thread is registered before the message is sent, and one already registered to someone else fails the step. Without `THREAD_OPERATOR` the thread has no operator, and the git shim refuses its commits and pushes.
+- **Commits and pushes from the workflow's own steps.** `as-operator <handle> <command>` runs the command with Dagu's automation identity removed (`GIT_OPERATOR`, the App's author and committer, and the `GIT_CONFIG_*` that send GitHub remotes over HTTPS with the App's credential) and the operator selected, so the git shim commits with their name and email and pushes over SSH with their key from the Wyrwood SSH agent (`SSH_AUTH_SOCK` defaults to `/run/wyrwood/ssh-agent.sock`, which Dagu does not pass to steps). `gh` stays the workspace's App. It is refused inside a T3 thread. Never name the workflow's parameter `OPERATOR`: Dagu exports parameters to every step, and the git shim would then commit as that handle in all of them.
+- **The result.** `OUTPUT_SCHEMA: <file>` passes a JSON Schema to `t3 thread start --output-schema` and asks the agent to end its reply with the same object on one line, `RESULT: <json>`. `t3 thread show` does not return the schema output, so the `RESULT:` line is the result. Write the schema for one line of JSON.
+- **The wait.** `READ_RESULT: "true"` on `t3-thread-wait` ends the step on the first of: the thread ended failed, interrupted, cancelled or rolled back; it waits on a person (a pending request); `TIMEOUT_SEC` ran out; the reply's last line is not `RESULT: <json object>`; the agent reported a failure; or a commit or pull request it reported is not on GitHub as reported. Otherwise `RESULT_FILE` holds the result object, as one line of JSON. Poll as the design asks, such as `INTERVAL_SEC: "15"`. Without `READ_RESULT` the wait is as before.
+
+The wait reads these fields of the result, so a schema that uses them must give them this shape; any other field, and any other `status`, is the caller's:
+
+| Field | Shape | The wait fails when |
+| --- | --- | --- |
+| `status` | string | it is `failed`; `reason` says why |
+| `commits` | list of `{"repository": "owner/name", "sha": "<40 hex>", "branch": "<name>"}`, `branch` optional | a commit is not in the repository, or not on the branch named |
+| `pull_requests` | list of `{"repository": "owner/name", "number": <n>, "branch": "<name>", "sha": "<40 hex>"}`, `branch` and `sha` optional | a pull request does not exist, or its head is not the branch or sha named |
+
+The claims are read with the workspace's `gh`, as its GitHub App. A check on what a claim means beyond that, such as who authored the commit, is the caller's.
+
+```yaml
+- id: start
+  action: dag.run
+  with:
+    dag: t3-thread-start
+    params:
+      PROJECT: /workspace/kaizen/kaizen
+      TITLE: "<what the step does> (${DAG_RUN_ID})"
+      MESSAGE_B64: ${MESSAGE_B64}
+      PROVIDER: codex
+      MODEL: gpt-6.1-terra
+      OPTIONS: reasoningEffort=medium
+      THREAD_OPERATOR: ${COMMIT_AS}   # from the workflow's configuration
+      OUTPUT_SCHEMA: /path/to/result.schema.json
+  output: START
+- id: wait
+  depends: [start]
+  action: dag.run
+  with:
+    dag: t3-thread-wait
+    params:
+      THREAD_ID: ${START.outputs.THREAD_ID}
+      TIMEOUT_SEC: "1800"
+      INTERVAL_SEC: "15"
+      READ_RESULT: "true"
+  output: WAIT
+- id: use
+  depends: [wait]
+  env:
+    - RESULT_FILE: ${WAIT.outputs.RESULT_FILE}
+  run: jq . "$RESULT_FILE"
+```
 
 ## Dagu failure triage
 
@@ -141,7 +194,7 @@ Handlers are built from shared steps, each usable from any DAG:
 toha apply /workflows/main/skills/release-watch <worktree of workspace/<slug>> --trust
 ```
 
-Tests: `tests/release-watch/watch.sh` runs `release-watch` against `file://` fixtures (recorded T3 Code feeds and generated ones) with `dagu` and `notify-send` stubbed. It covers parsing, first polls, the latest link, prereleases, coalescing, the feed gap, failed and duplicate enqueues and their pending retries, replay, webhook routing and the Trowel snippet. `tests/release-watch/standard-dag.sh` verifies the standard schedule with an older shared script in an isolated Dagu run. `tests/reactions/reactions.sh` runs `gh-workflow-run` and `artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s per-title lock and `t3-thread-wait` with `t3` stubbed, and dry-runs the release-watch sub-DAGs.
+Tests: `tests/release-watch/watch.sh` runs `release-watch` against `file://` fixtures (recorded T3 Code feeds and generated ones) with `dagu` and `notify-send` stubbed. It covers parsing, first polls, the latest link, prereleases, coalescing, the feed gap, failed and duplicate enqueues and their pending retries, replay, webhook routing and the Trowel snippet. `tests/release-watch/standard-dag.sh` verifies the standard schedule with an older shared script in an isolated Dagu run. `tests/reactions/reactions.sh` runs `gh-workflow-run` and `artifact-wait` with `gh`, `curl` and `npm` stubbed, checks `t3-thread-start`'s per-title lock, operator registration and output schema and each ending of `t3-thread-wait`, with and without `--result`, with `t3` and `gh` stubbed and the workspace's git shim against a scratch home, runs the `t3-thread` sub-DAGs in a scratch Dagu with the new parameters and with an existing caller's, and dry-runs the release-watch sub-DAGs. `tests/as-operator/as-operator.sh` runs `as-operator` with Dagu's automation identity in the environment and checks that a step's commit and push are the operator's.
 
 ## Upstream watch
 
