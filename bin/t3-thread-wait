@@ -37,13 +37,21 @@
 #     what is left of it.
 # With --result each read (the polls of `t3 thread show`, and `gh api`) writes to a file in
 # a scratch folder, not to a pipe, and the wait waits on the read's exit only, under
-# timeout(1) in the foreground: SIGTERM when the time is up, SIGKILL 0.25 s later. So a read
-# that ignores SIGTERM, or a child of it that keeps its output open, cannot hold the wait: it
-# ends within TIMEOUT_SEC + 0.25 s. A read's output is what it wrote by its exit; output a
-# child of it writes later is not waited for. The read stays in the wait's process group,
-# so in a Dagu step, Dagu's SIGKILL of the step's process group ends it, and any child it
-# leaves running unless that child moved to a session or group of its own; the wait does
-# not end such a child itself, and outside Dagu nothing does.
+# timeout(1) in the foreground: SIGTERM when the time is up, SIGKILL 0.25 s later. The
+# contract:
+# - Deadline. The read ends within TIMEOUT_SEC + 0.25 s, even if it ignores SIGTERM or a
+#   child of it keeps its output open. The deadline bounds the read, not the delivery of
+#   its diagnostics, which the wait copies to its own stderr afterwards: a caller that
+#   leaves that stderr unread can hold the wait. Under Dagu a step's output goes to log
+#   files, which do not block.
+# - Output. A read's output is what is in its file when the wait reads it, after the read
+#   exits. So the verdict assumes the reading command has written its whole reply before
+#   it exits, as `t3 thread show` and `gh api` do (traced). Output a child of it writes
+#   later is not waited for, and a child that writes in that window is read.
+# - Processes. At the wait's own deadline the read is killed, and a child it started in
+#   the same process group may run on until the step ends. On a Dagu cancellation or step
+#   timeout, Dagu's SIGKILL of the step's process group ends the read and that child. A
+#   child in a session or group of its own survives either; outside Dagu nothing ends it.
 # Without --result the wait runs exactly as it did before --result existed.
 # Any other field, and any other `status`, is the caller's. The result is the
 # `RESULT:` line, not `t3 thread start --output-schema`'s output: `t3 thread show` does
@@ -52,9 +60,16 @@
 # KEY=value lines are still printed.
 set -euo pipefail
 
+# Only the explicit opt-in form, --result and an id, reads a result; anything else is
+# checked, and refused, exactly as before --result existed (a sole `--result` is an id)
 result=false
-[ "${1:-}" = --result ] && { result=true; shift; }
-[ $# -eq 1 ] && [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait [--result] THREAD_ID" >&2; exit 2; }
+if [ $# -eq 2 ] && [ "$1" = --result ]; then
+    result=true
+    shift
+    [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait --result THREAD_ID" >&2; exit 2; }
+else
+    [ $# -eq 1 ] && [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait THREAD_ID" >&2; exit 2; }
+fi
 id=$1
 timeout=${T3_THREAD_WAIT_TIMEOUT:-3600} interval=${T3_THREAD_WAIT_INTERVAL:-30}
 # Times in microseconds since boot, from /proc/uptime: a monotonic clock, so setting the

@@ -557,6 +557,21 @@ under() { awk -v t="$1" -v max="$2" 'BEGIN { exit !(t < max) }'; }
 # path must give the same status, the same lines and the same message as main.
 main_wait="$scratch/main-t3-thread-wait"
 git -C "$root" show origin/main:bin/t3-thread-wait >"$main_wait" 2>/dev/null && chmod +x "$main_wait" || main_wait=""
+# And invocations without the opt-in form: none, an invalid id, two ids, a sole --result
+for args in "" "a b" "x y z" "--result" "--result a b"; do
+    new_case "t3-wait-as-main-args-$(printf '%s' "$args" | tr -c 'a-z' '_')"
+    started
+    eval "set -- $args"
+    # Polls back to back, so an id T3 does not know fails three times, not by the clock
+    T3_THREAD_WAIT_TIMEOUT=2 T3_THREAD_WAIT_INTERVAL=0 bash -c 't3-thread-wait "$@"; echo "rc=$?"' _ "$@" >"$STUB_STATE/branch.out" 2>"$STUB_STATE/branch.err" || true
+    if [ -n "$main_wait" ]; then
+        T3_THREAD_WAIT_TIMEOUT=2 T3_THREAD_WAIT_INTERVAL=0 bash -c 'w=$1; shift; "$w" "$@"; echo "rc=$?"' _ "$main_wait" "$@" >"$STUB_STATE/main.out" 2>"$STUB_STATE/main.err" || true
+        check "'$args': the same status and lines as main" cmp "$STUB_STATE/branch.out" "$STUB_STATE/main.out"
+        check "'$args': and the same message" cmp "$STUB_STATE/branch.err" "$STUB_STATE/main.err"
+    fi
+done
+set --
+
 for fixture in "STUB_T3_STDERR_HOLD=1" "STUB_T3_SHOW_DELAY=0.6"; do
     new_case "t3-wait-as-main-${fixture%%=*}"
     started
@@ -597,6 +612,36 @@ check "a GitHub read that ignores SIGTERM still ends the wait at the timeout" aw
 check "failing it" is "$rc" 1
 check "and saying so" logged stderr "ran out while GitHub was read"
 check "with the read itself killed" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh.pid"
+
+# The deadline bounds the read, not the delivery of its diagnostics (round 6). With 4 MiB
+# of diagnostics, more than a pipe holds even at its 1 MiB maximum (uutils cat enlarges a
+# pipe it writes to), and the wait's stderr a pipe nobody reads, the read still ends in
+# time, and the wait is held only until its diagnostics are taken, which here takes it
+# past its deadline. Under Dagu they go to a log file.
+new_case t3-result-unread-stderr
+started
+read -r blocked rc_after < <(T3_THREAD_WAIT_TIMEOUT=0.4 STUB_T3_STDERR_BYTES=4194304 STUB_T3_REPLY='RESULT: {}' \
+    python3 -I -c '
+import subprocess, sys, time
+p = subprocess.Popen(["t3-thread-wait", "--result", sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+time.sleep(1.0)
+blocked = p.poll() is None
+err = p.stderr.read(); p.stdout.read()
+print(blocked, p.wait())
+' "$id")
+check "the read itself ended within the deadline" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
+check "while the wait waited on its unread stderr, past the deadline" is "$blocked" True
+check "and, once that was read, ended: with the time used up, as a timeout" is "$rc_after" 1
+
+# At the wait's own deadline the read is killed; a child it started in the same group may
+# run on until the step ends. A cancellation ends both (below).
+new_case t3-result-child-at-deadline
+started
+T3_THREAD_WAIT_TIMEOUT=0.5 STUB_T3_SHOW_DELAY=5 STUB_T3_IGNORE_TERM=1 run t3-thread-wait --result "$id"
+check "at the deadline the wait fails" is "$rc" 1
+check "and the read is killed" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
+check "while its child runs on, until the step ends (a stated boundary)" bash -c 'kill -0 "$(cat "$1")"' _ "$STUB_STATE/t3-child.pid"
+kill "$(cat "$STUB_STATE/t3-child.pid")" 2>/dev/null || true
 
 # A read that answers and exits while a child of it keeps its output open: the read's
 # output is in its file at its exit, so the child holds nothing up. The wait does not end
@@ -660,6 +705,19 @@ for mode in default result; do
         check "SIG$sig to the wait's group ends the wait as it did on main" is "$rc" "$([ "$sig" = TERM ] && echo 143 || echo 137)"
         if [ "$mode" = result ]; then
             check "and its read, which had 10 s to go, at once (${t}s)" bash -c '! kill -0 "$1" 2>/dev/null' _ "$read_pid"
+            if [ "$sig" = KILL ]; then
+                # A read with a child in the group, as at the deadline above: both end here
+                new_case "t3-wait-cancel-result-child"
+                started
+                T3_THREAD_WAIT_TIMEOUT=5 STUB_T3_SHOW_DELAY=10 STUB_T3_IGNORE_TERM=1 \
+                    setsid t3-thread-wait --result "$id" >/dev/null 2>&1 &
+                cancel_pid=$!
+                for _ in $(seq 50); do [ -s "$STUB_STATE/t3-child.pid" ] && break; sleep 0.1; done
+                kill -KILL -- "-$cancel_pid"; wait "$cancel_pid" 2>/dev/null || true
+                sleep 0.2
+                check "SIGKILL to the step's group ends the read" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
+                check "and its child in the group" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3-child.pid"
+            fi
         else
             for _ in $(seq 40); do kill -0 "$read_pid" 2>/dev/null || break; sleep 0.1; done
             t=$(elapsed "$start")
@@ -906,8 +964,9 @@ EOT
 start=$EPOCHREALTIME
 STUB_T3_EXEC_SLEEP=10 dagu_case
 t=$(elapsed "$start")
-# main measured 3.2 s here; the default path is main's, so this only guards a regression
-check "the run ends no later than on main (${t}s)" under "$t" 4.5
+# main measured 3.2 s here, and the default path is main's. The bound only has to tell the
+# wait's 3 s timeout from the read's 10 s (round 3's regression), on a busy host too.
+check "the run ends at the wait's timeout, not the read's 10 s (${t}s)" under "$t" 8
 check "failed, as on main" has "$(cat "$STUB_STATE/dagu.out")" "Result: Failed"
 check "with the read gone" bash -c 'sleep 0.3; ! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
 

@@ -18,7 +18,8 @@
 #                                    sleep N, as a read that hangs; STUB_T3_DELAYED=N
 #                                    writes half its answer and exits, and a child
 #                                    writes the rest N seconds later; STUB_T3_STDERR_HOLD=N
-#                                    leaves a child (sleep N) holding only its stderr
+#                                    leaves a child (sleep N) holding only its stderr;
+#                                    STUB_T3_STDERR_BYTES=N writes N bytes to stderr
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
 #   thread send ID -                 saves stdin to send.message
@@ -39,8 +40,14 @@ case "$1 $2" in
             exit
         fi
         [ -z "${STUB_T3_SHOW_FAIL:-}" ] || { echo "t3: server unavailable" >&2; exit 1; }
-        if [ -n "${STUB_T3_IGNORE_TERM:-}" ]; then trap '' TERM; echo $$ >"$STUB_STATE/t3.pid"; fi
-        sleep "${STUB_T3_SHOW_DELAY:-0}"
+        if [ -n "${STUB_T3_IGNORE_TERM:-}" ]; then
+            # Its sleep is a child in its process group, which ignores SIGTERM too
+            trap '' TERM; echo $$ >"$STUB_STATE/t3.pid"
+            sleep "${STUB_T3_SHOW_DELAY:-0}" & echo $! >"$STUB_STATE/t3-child.pid"; wait $!
+        else
+            sleep "${STUB_T3_SHOW_DELAY:-0}"
+        fi
+        if [ -n "${STUB_T3_STDERR_BYTES:-}" ]; then head -c "$STUB_T3_STDERR_BYTES" /dev/zero | tr '\0' x >&2; echo $$ >"$STUB_STATE/t3.pid"; fi
         if [ -n "${STUB_T3_EXEC_SLEEP:-}" ]; then echo $$ >"$STUB_STATE/t3.pid"; exec sleep "$STUB_T3_EXEC_SLEEP"; fi
         if [ -n "${STUB_T3_LINGER:-}" ]; then sleep "$STUB_T3_LINGER" & echo $! >"$STUB_STATE/t3-linger.pid"; fi
         if [ -n "${STUB_T3_STDERR_HOLD:-}" ]; then sleep "$STUB_T3_STDERR_HOLD" >/dev/null & fi
