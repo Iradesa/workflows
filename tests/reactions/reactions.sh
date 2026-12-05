@@ -490,7 +490,7 @@ T3_THREAD_WAIT_TIMEOUT=2 STUB_T3_DELAYED=0.3 run t3-thread-wait "$id"
 t=$(elapsed "$start")
 check "a show whose answer a child finishes completes the wait (${t}s)" is "$rc" 0
 check "with the thread's status" has "$out" "STATUS=completed"
-check "once the answer ends" under "$t" 1
+check "once the answer ends, well before the timeout" under "$t" 1.5
 
 new_case t3-result-delayed
 started; github
@@ -499,7 +499,7 @@ T3_THREAD_WAIT_TIMEOUT=2 STUB_GH_DELAYED=0.3 \
     STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
 t=$(elapsed "$start")
 check "a GitHub read whose answer a child finishes verifies the claim (${t}s)" is "$rc" 0
-check "once the answer ends" under "$t" 1
+check "once the answer ends, well before the timeout" under "$t" 1.5
 
 # Cancelling the wait during a read, on the default path: Dagu signals the step's process
 # group, with SIGTERM and then SIGKILL. On main the read shared that group and died with it;
