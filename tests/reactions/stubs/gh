@@ -26,6 +26,7 @@ case "$1 $2" in
         fi
         ;;
     api\ *)
+        echo "GH_REPO=${GH_REPO:-}" >>"$STUB_STATE/gh.log"
         path=$2 filter=.
         [ "${3:-}" = --jq ] && filter=$4
         gh=$(cat "$STUB_STATE/github.json" 2>/dev/null || echo '{}')

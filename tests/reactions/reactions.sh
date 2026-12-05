@@ -377,6 +377,7 @@ check "and the result object, in a file" is "$(jq -c . "$rf" 2>&1)" "$(jq -c . <
 check "after checking the commit is on its branch" logged gh.log "gh api repos/o/r/compare/$A...scratch/x --jq .status"
 check "the commit named without a branch exists" logged gh.log "gh api repos/o/r/commits/$B --jq .sha"
 check "and the pull request" logged gh.log "gh api repos/o/r/pulls/12"
+check "naming the repository for the gh shim" is "$(grep -c '^GH_REPO=o/r$' "$STUB_STATE/gh.log")" 3
 
 fails t3-result-none 'All done.' "its last reply carries no result"
 fails t3-result-not-json 'RESULT: {oops' "its RESULT is not a JSON object"

@@ -21,7 +21,8 @@
 #     and nobody watches an unattended run, so it fails then and not at the timeout;
 #   - no result: the reply's last non-blank line is not `RESULT: <json object>`;
 #   - a reported failure: the result's `status` is `failed` (its `reason` says why);
-#   - a claim not on GitHub as reported, checked with `gh api`:
+#   - a claim not on GitHub as reported, checked with `gh api` (GH_REPO names the
+#     repository, so the workspace's gh shim mints its App token for that owner):
 #       commits:       [{"repository": "owner/name", "sha": "<40 hex>", "branch": "<name>"?}]
 #                      the commit exists, and is on the branch when one is named
 #       pull_requests: [{"repository": "owner/name", "number": <n>, "branch"?, "sha"?}]
@@ -109,18 +110,18 @@ while IFS=$'\x1f' read -r repo sha branch; do
         || bad "it claims $claim, which is not a repository, full sha and branch name"
     if [ -n "$branch" ]; then
         # The commit is on the branch when the branch is the commit or ahead of it
-        seen=$(gh api "repos/$repo/compare/$sha...$branch" --jq .status </dev/null 2>&1) \
+        seen=$(GH_REPO=$repo gh api "repos/$repo/compare/$sha...$branch" --jq .status </dev/null 2>&1) \
             || bad "it claims $claim, and GitHub has no such commit or branch: $seen"
         [[ "$seen" == identical || "$seen" == ahead ]] || bad "it claims $claim, and the branch does not hold it ($seen)"
     else
-        seen=$(gh api "repos/$repo/commits/$sha" --jq .sha </dev/null 2>&1) && [ "$seen" = "$sha" ] \
+        seen=$(GH_REPO=$repo gh api "repos/$repo/commits/$sha" --jq .sha </dev/null 2>&1) && [ "$seen" = "$sha" ] \
             || bad "it claims $claim, and GitHub has no such commit: $seen"
     fi
 done < <(jq -r '(.commits // [])[] | [.repository, .sha, .branch] | map(. // "" | tostring) | join("\u001f")' "$result_file")
 while IFS=$'\x1f' read -r repo number branch sha; do
     claim="pull request $repo#$number${branch:+ from $branch}${sha:+ at $sha}"
     [[ "$repo" =~ $repo_re && "$number" =~ ^[1-9][0-9]*$ ]] || bad "it claims $claim, which is not a repository and number"
-    seen=$(gh api "repos/$repo/pulls/$number" --jq '[.head.ref, .head.sha] | join(" ")' </dev/null 2>&1) \
+    seen=$(GH_REPO=$repo gh api "repos/$repo/pulls/$number" --jq '[.head.ref, .head.sha] | join(" ")' </dev/null 2>&1) \
         || bad "it claims $claim, and GitHub has no such pull request: $seen"
     read -r head_ref head_sha <<<"$seen"
     [ -z "$branch" ] || [ "$branch" = "$head_ref" ] || bad "it claims $claim, and its head is $head_ref"
