@@ -11,7 +11,11 @@
 #                                    unknown ID, or every time when STUB_T3_SHOW_FAIL is
 #                                    set; STUB_T3_SHOW_DELAY slows it, and with
 #                                    STUB_T3_IGNORE_TERM it ignores SIGTERM, as does
-#                                    its sleep, and writes its pid to t3.pid
+#                                    its sleep, and writes its pid to t3.pid.
+#                                    STUB_T3_LINGER=N leaves a child (sleep N) holding
+#                                    its output after it exits, its pid in t3-linger.pid;
+#                                    STUB_T3_EXEC_SLEEP=N writes t3.pid and becomes
+#                                    sleep N, as a read that hangs
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
 #   thread send ID -                 saves stdin to send.message
@@ -34,6 +38,8 @@ case "$1 $2" in
         [ -z "${STUB_T3_SHOW_FAIL:-}" ] || { echo "t3: server unavailable" >&2; exit 1; }
         if [ -n "${STUB_T3_IGNORE_TERM:-}" ]; then trap '' TERM; echo $$ >"$STUB_STATE/t3.pid"; fi
         sleep "${STUB_T3_SHOW_DELAY:-0}"
+        if [ -n "${STUB_T3_EXEC_SLEEP:-}" ]; then echo $$ >"$STUB_STATE/t3.pid"; exec sleep "$STUB_T3_EXEC_SLEEP"; fi
+        if [ -n "${STUB_T3_LINGER:-}" ]; then sleep "$STUB_T3_LINGER" & echo $! >"$STUB_STATE/t3-linger.pid"; fi
         jq -e --arg id "$id" 'any(.[]; .threadId == $id)' "$threads" >/dev/null \
             || { echo "t3: no thread $id" >&2; exit 1; }
         n=$(( $(cat "$STUB_STATE/shows.$id" 2>/dev/null || echo 0) + 1 ))

@@ -471,6 +471,49 @@ check "failing it" is "$rc" 1
 check "and saying so" logged stderr "ran out while GitHub was read"
 check "with nothing of the read left running" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh.pid"
 
+# A read that exits in time while a child of it keeps its output open: the wait takes the
+# read's output without waiting for that child, and kills it
+new_case t3-wait-show-linger
+started
+start=$EPOCHREALTIME
+T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_LINGER=3 run t3-thread-wait "$id"
+t=$(elapsed "$start")
+check "a show whose child holds its output still completes the wait (${t}s)" is "$rc" 0
+check "within the timeout" under "$t" 1
+check "and the child is gone" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3-linger.pid"
+
+new_case t3-result-linger
+started; github
+start=$EPOCHREALTIME
+XDG_STATE_HOME="$STUB_STATE/xdg" T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_LINGER=3 \
+    STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
+t=$(elapsed "$start")
+check "a GitHub read whose child holds its output still verifies the claim (${t}s)" is "$rc" 0
+check "within the timeout" under "$t" 1
+check "and the child is gone" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh-linger.pid"
+
+# Cancelling the wait during a read, on the default path: Dagu signals the step's process
+# group, with SIGTERM and then SIGKILL. On main the read shared that group and died with it;
+# here it must die too, though it runs in a group of its own.
+for sig in TERM KILL; do
+    new_case "t3-wait-cancel-$sig"
+    started
+    rm -f "$STUB_STATE/t3.pid"
+    XDG_STATE_HOME="$STUB_STATE/xdg" T3_THREAD_WAIT_TIMEOUT=3 STUB_T3_EXEC_SLEEP=10 \
+        setsid t3-thread-wait "$id" >/dev/null 2>&1 &
+    wait_pid=$!
+    for _ in $(seq 50); do [ -s "$STUB_STATE/t3.pid" ] && break; sleep 0.1; done
+    read_pid=$(cat "$STUB_STATE/t3.pid")
+    start=$EPOCHREALTIME
+    kill "-$sig" -- "-$wait_pid"
+    rc=0; wait "$wait_pid" 2>/dev/null || rc=$?
+    for _ in $(seq 10); do kill -0 "$read_pid" 2>/dev/null || break; sleep 0.1; done
+    t=$(elapsed "$start")
+    check "SIG$sig to the wait's group ends the wait as it did on main" is "$rc" "$([ "$sig" = TERM ] && echo 143 || echo 137)"
+    check "and its read, which had 10 s to go (${t}s)" bash -c '! kill -0 "$1" 2>/dev/null' _ "$read_pid"
+    check "at once" under "$t" 1
+done
+
 new_case t3-result-pending-completed
 started
 XDG_STATE_HOME="$STUB_STATE/xdg" STUB_T3_PENDING=1 STUB_T3_REPLY='RESULT: {}' run t3-thread-wait --result "$id"
@@ -524,6 +567,7 @@ env:
   - XDG_STATE_HOME: $STUB_STATE/xdg
   - T3_THREAD_START_GIT_OPERATOR: $scratch/git-operator
   - STUB_T3_REPLY_FILE: $STUB_STATE/reply
+  - STUB_T3_EXEC_SLEEP: "${STUB_T3_EXEC_SLEEP:-}"
   - PATH: $PATH
   - GIT_OPERATOR: automation
   - GIT_CONFIG_COUNT: "1"
@@ -647,6 +691,29 @@ check "registers no operator" is "$(registered thread-0)" ""
 check "passes the link" is "$(cat "$STUB_STATE/link" 2>&1)" "https://t3/thread-0"
 check "and the reply" cmp "$STUB_STATE/received" "$STUB_STATE/reply"
 check "the wait's outputs are main's, with no RESULT_FILE" is "$(cat "$STUB_STATE/keys" 2>&1)" "CREATED_AT REPLY_FILE RESULT STATUS"
+
+new_case t3-dagu-timeout-during-read
+# A parent whose 1 s timeout runs out while the wait (TIMEOUT_SEC 3) is in a read that would
+# take 10 s. On main the run ended at the wait's 3 s and left nothing; it must not take longer,
+# or leave the read running.
+echo '[{"threadId":"thread-0","title":"t","archived":false,"link":"https://t3/thread-0"}]' >"$STUB_STATE/threads.json"
+mkdir -p "$STUB_STATE/dags"
+cat >"$STUB_STATE/dags/parent.yml" <<'EOT'
+shell: bash
+timeout_sec: 1
+steps:
+  - id: done
+    action: dag.run
+    with:
+      dag: t3-thread-wait
+      params: {THREAD_ID: thread-0, TIMEOUT_SEC: "3", INTERVAL_SEC: "1"}
+EOT
+start=$EPOCHREALTIME
+STUB_T3_EXEC_SLEEP=10 dagu_case
+t=$(elapsed "$start")
+check "the run ends no later than on main (${t}s)" under "$t" 3.5
+check "failed, as on main" has "$(cat "$STUB_STATE/dagu.out")" "Result: Failed"
+check "with the read gone" bash -c 'sleep 0.3; ! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
 
 # --- artifact-wait ----------------------------------------------------------------
 

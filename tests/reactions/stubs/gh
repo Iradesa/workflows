@@ -7,7 +7,8 @@
 #   api:          what $STUB_STATE/github.json holds, read as GitHub would, filtered
 #                 by --jq; anything else there is not found. STUB_GH_DELAY slows it;
 #                 with STUB_GH_IGNORE_TERM it ignores SIGTERM, as does its sleep, and
-#                 writes its pid to $STUB_STATE/gh.pid.
+#                 writes its pid to $STUB_STATE/gh.pid. STUB_GH_LINGER=N leaves a child
+#                 (sleep N) holding its output after it exits, its pid in gh-linger.pid.
 #                 {"owner/repo": {"branches": {NAME: TIP_SHA},
 #                                 "commits": {SHA: [each branch that holds it]},
 #                                 "pulls": {"N": {"ref": NAME, "sha": SHA}}}}
@@ -34,6 +35,7 @@ case "$1 $2" in
         echo "GH_REPO=${GH_REPO:-}" >>"$STUB_STATE/gh.log"
         if [ -n "${STUB_GH_IGNORE_TERM:-}" ]; then trap '' TERM; echo $$ >"$STUB_STATE/gh.pid"; fi
         sleep "${STUB_GH_DELAY:-0}"
+        if [ -n "${STUB_GH_LINGER:-}" ]; then sleep "$STUB_GH_LINGER" & echo $! >"$STUB_STATE/gh-linger.pid"; fi
         path=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$2") filter=.
         [ "${3:-}" = --jq ] && filter=$4
         gh=$(cat "$STUB_STATE/github.json" 2>/dev/null || echo '{}')
