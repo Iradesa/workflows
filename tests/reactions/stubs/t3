@@ -6,11 +6,14 @@
 #                                    $STUB_T3_RUNNING_SHOWS [0] shows, then
 #                                    $STUB_T3_STATUS [completed], with createdAt and one
 #                                    message, $STUB_T3_REPLY [Done.] or the
-#                                    contents of $STUB_T3_REPLY_FILE. Fails for an unknown
-#                                    ID, or every time when STUB_T3_SHOW_FAIL is set;
-#                                    STUB_T3_SHOW_DELAY slows it
+#                                    contents of $STUB_T3_REPLY_FILE, and
+#                                    $STUB_T3_PENDING [0] pending requests. Fails for an
+#                                    unknown ID, or every time when STUB_T3_SHOW_FAIL is
+#                                    set; STUB_T3_SHOW_DELAY slows it
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
+#   thread send ID -                 saves stdin to send.message
+# start and send also append `start ID` and `send ID` to events.log.
 set -euo pipefail
 threads="$STUB_STATE/threads.json"
 [ -f "$threads" ] || echo '[]' >"$threads"
@@ -37,8 +40,9 @@ case "$1 $2" in
         # Exactly, trailing newlines included: --rawfile, not a command substitution
         if [ -n "${STUB_T3_REPLY_FILE:-}" ]; then reply=$STUB_T3_REPLY_FILE; else
             reply="$STUB_STATE/reply.$id.$$"; printf %s "${STUB_T3_REPLY:-Done.}" >"$reply"; fi
-        jq --arg id "$id" --arg s "$status" --rawfile reply "$reply" \
-            '{thread: ((.[] | select(.threadId == $id)) + {status: $s, createdAt: "2026-11-29T01:00:00.000Z"}),
+        jq --arg id "$id" --arg s "$status" --rawfile reply "$reply" --argjson pending "${STUB_T3_PENDING:-0}" \
+            '{thread: ((.[] | select(.threadId == $id)) + {status: $s, createdAt: "2026-11-29T01:00:00.000Z",
+                                                            pendingRequestCount: $pending}),
               error: null, messages: [{role: "assistant", text: $reply}]}' "$threads"
         ;;
     "thread start")
@@ -56,7 +60,12 @@ case "$1 $2" in
         id="thread-$n"
         jq --arg id "$id" --arg t "$title" '. + [{threadId: $id, title: $t, archived: false, link: ("https://t3/" + $id)}]' \
             "$threads" >"$threads.new" && mv "$threads.new" "$threads"
+        echo "start $id" >>"$STUB_STATE/events.log"
         printf '{"threadId":"%s"}\n' "$id"
+        ;;
+    "thread send")
+        echo "send $3" >>"$STUB_STATE/events.log"
+        cat >"$STUB_STATE/send.message"
         ;;
     *) echo "t3 stub: unexpected $*" >&2; exit 2 ;;
 esac

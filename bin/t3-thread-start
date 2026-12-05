@@ -8,7 +8,13 @@ Supports:
 - Codex / Claude model options (`--option id=value`),
 - reconciliation after an ambiguous `t3 thread start` error or timeout,
 - stripping inherited Git automation/operator environment variables so automated
-  threads start with no Git operator registration.
+  threads start with no Git operator registration,
+- registering the operator a workflow names (`--operator`) for the thread, as the
+  workflow and never the agent; without it the thread has no operator and the git shim
+  refuses its commits and pushes,
+- an output schema (`--output-schema`), passed to `t3 thread start`, with the agent
+  asked for the same object as its last line (`RESULT: <json>`), which
+  `t3-thread-wait --result` reads: `t3 thread show` does not return the schema output.
 
 Prints `THREAD_ID`, `LINK`, and `CREATED` lines (or JSON with `--json`).
 """
@@ -21,6 +27,7 @@ import hashlib
 import time
 import json
 import os
+import re
 import subprocess
 import sys
 from typing import Any
@@ -51,6 +58,29 @@ STRIP_PREFIX_ENV = (
     "GIT_CONFIG_KEY_",
     "GIT_CONFIG_VALUE_",
 )
+
+# The registration lands a moment after `t3 thread start` has started the run: no start
+# command creates a thread without starting it. So the agent waits for it.
+OPERATOR_NOTICE = (
+    "Git operator: this workflow registers {handle} as this thread's operator, so plain "
+    "`git` commits and pushes as {handle}. The registration lands just after the thread "
+    "starts. Before your first git command, run `git operator`; until it prints {handle}, "
+    "wait 10 seconds and run it again, up to 12 times. If it never prints {handle}, run no "
+    "git command that commits or pushes, and report that no operator was registered. Never "
+    "run `git operator set` or `git <handle> ...`, and never set OPERATOR or GIT_OPERATOR."
+)
+
+RESULT_INSTRUCTION = (
+    "Result: end your reply with your result as one JSON object on a single last line, "
+    "`RESULT: <json>`, with nothing after it. It is the same object as the output this run "
+    "asks you to return, and matches this JSON Schema: {schema}\n"
+    "The workflow reads `status`: `failed`, with a `reason`, says you could not do the work. "
+    "Where the schema has them, list each commit you pushed in `commits` as "
+    '{{"repository": "owner/name", "sha": "<full sha>", "branch": "<branch>"}} and each pull '
+    'request you opened or changed in `pull_requests` as {{"repository": "owner/name", '
+    '"number": <number>}}: the workflow checks each one on GitHub.'
+)
+OPERATOR_HANDLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def sanitized_env(strip_git_operator: bool) -> dict[str, str]:
@@ -204,6 +234,66 @@ def emit_result(
         print(f"CREATED={'true' if created else 'false'}")
 
 
+def operator_error(handle: str) -> str | None:
+    """Why `handle` cannot be registered, or None. Checked before a thread is started."""
+    if not OPERATOR_HANDLE.match(handle):
+        return f"--operator {handle!r} is not a handle"
+    if handle == "automation":
+        return "--operator automation is refused: agent threads commit as a person"
+    if not os.path.isfile(os.path.expanduser(f"~/.config/git/operators/{handle}")):
+        return f"--operator {handle}: unknown operator (no ~/.config/git/operators/{handle})"
+    tool = git_operator_tool()
+    if not os.access(tool, os.X_OK):
+        return f"--operator needs git-operator, and {tool} is not executable"
+    return None
+
+
+def git_operator_tool() -> str:
+    return os.environ.get("T3_THREAD_START_GIT_OPERATOR") or os.path.expanduser(
+        "~/.local/bin/git-operator"
+    )
+
+
+def register_operator(thread_id: str, handle: str, *, timeout: float) -> None:
+    """Register `handle` for the thread, as the workflow: the agent never registers one.
+
+    Calls git-operator directly, with no operator selector and no Git config from the
+    caller (such as Dagu's automation identity): through the git shim, a registration
+    made with OPERATOR or GIT_OPERATOR set to automation is refused once a thread id is
+    set. git-operator refuses a thread already registered to someone else."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"OPERATOR", "GIT_OPERATOR"} and not k.startswith("GIT_CONFIG")
+    }
+    env["T3CODE_THREAD_ID"] = thread_id
+    proc = subprocess.run(
+        [git_operator_tool(), "set", handle],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git operator set {handle} for thread {thread_id} failed: "
+            f"{(proc.stderr or proc.stdout).strip() or proc.returncode}"
+        )
+
+
+def load_schema(path: str) -> tuple[str, str]:
+    """The schema file's absolute path and its JSON on one line; raises ValueError."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            schema = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"--output-schema {path}: {exc}") from exc
+    if not isinstance(schema, dict):
+        raise ValueError(f"--output-schema {path}: a JSON Schema is an object")
+    return os.path.abspath(path), json.dumps(schema, separators=(",", ":"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Start or reuse a T3 Code thread.")
     p.add_argument("--project", required=True, help="T3 Code project id or path.")
@@ -269,6 +359,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Keep inherited Git operator environment variables.",
     )
+    p.add_argument(
+        "--operator",
+        default="",
+        help="Git operator handle to register for the thread (from the workflow's "
+        "configuration). Without it the thread has none and cannot commit or push.",
+    )
+    p.add_argument(
+        "--output-schema",
+        default="",
+        help="JSON Schema file for the agent's result; also asks for it as the last line, "
+        "`RESULT: <json>`, which t3-thread-wait --result reads.",
+    )
     p.add_argument("--timeout", type=float, default=20.0, help="Subprocess timeout in seconds.")
     p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
     return p
@@ -300,14 +402,39 @@ def main(argv: list[str]) -> int:
         print("t3-thread-start: launch message must not be empty", file=sys.stderr)
         return 2
 
-    prompt = body if args.no_banner or not args.banner else f"{args.banner}\n\n{body}"
+    if args.operator:
+        problem = operator_error(args.operator)
+        if problem:
+            print(f"t3-thread-start: {problem}", file=sys.stderr)
+            return 2
+    schema_path = schema_json = ""
+    if args.output_schema:
+        try:
+            schema_path, schema_json = load_schema(args.output_schema)
+        except ValueError as exc:
+            print(f"t3-thread-start: {exc}", file=sys.stderr)
+            return 2
+
+    parts = [] if args.no_banner or not args.banner else [args.banner]
+    if args.operator:
+        parts.append(OPERATOR_NOTICE.format(handle=args.operator))
+    parts.append(body)
+    if schema_json:
+        parts.append(RESULT_INSTRUCTION.format(schema=schema_json))
+    prompt = "\n\n".join(parts)
     env = sanitized_env(args.strip_git_operator)
+
+    def register(thread_id: str) -> None:
+        if args.operator:
+            register_operator(thread_id, args.operator, timeout=args.timeout)
     # Two callers with the same title (concurrent Dagu runs, say) would both find no
     # thread and both start one: hold a lock per title from the lookup to the start.
     # Per title alone, since one caller may name the project by path and another by id.
     held = title_lock(args.title)  # released when the process exits
 
     def handle_reused(existing_thread: dict[str, Any], reused_by: str) -> int:
+        # Registered before any message goes to it, so there is no race to wait out
+        register(existing_thread["threadId"])
         if args.retry_failed_turn and existing_thread.get("status", "").lower() in {"failed", "error"}:
             send_message(existing_thread["threadId"], prompt, env=env, timeout=args.timeout)
             refreshed = show_thread(existing_thread["threadId"], env=env, timeout=args.timeout)
@@ -364,6 +491,8 @@ def main(argv: list[str]) -> int:
         cmd.extend(["--worktree", args.worktree])
     if args.branch:
         cmd.extend(["--branch", args.branch])
+    if schema_path:
+        cmd.extend(["--output-schema", schema_path])
     cmd.extend([args.project, "-"])
 
     start_err = ""
@@ -379,6 +508,12 @@ def main(argv: list[str]) -> int:
                 thread_obj = parsed.get("thread") if isinstance(parsed.get("thread"), dict) else parsed
                 norm = normalize_thread(thread_obj)
                 if norm["threadId"]:
+                    # First, as the agent is already running
+                    try:
+                        register(norm["threadId"])
+                    except (subprocess.TimeoutExpired, RuntimeError) as exc:
+                        print(f"t3-thread-start: started {norm['threadId']}, but {exc}", file=sys.stderr)
+                        return 1
                     # `t3 thread start --json` prints only the id; `thread show` has the link.
                     # The lookup is optional, so it only uses what is left of --timeout,
                     # counted from the start: a caller such as triage allows the helper
@@ -405,6 +540,11 @@ def main(argv: list[str]) -> int:
         threads_after = list_project_threads(args.project, env=env, timeout=args.timeout)
         reconciled = find_open_by_title(threads_after, args.title)
         if reconciled:
+            try:
+                register(reconciled["threadId"])
+            except (subprocess.TimeoutExpired, RuntimeError) as exc:
+                print(f"t3-thread-start: started {reconciled['threadId']}, but {exc}", file=sys.stderr)
+                return 1
             emit_result(reconciled, created=True, reused_by="reconciled", as_json=args.as_json)
             return 0
     except (subprocess.TimeoutExpired, RuntimeError):

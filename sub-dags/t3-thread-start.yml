@@ -2,8 +2,16 @@
 # bin/t3-thread-start so normal DAGs can `call: t3-thread-start` while
 # out-of-band commands (such as Dagu failure triage) call the CLI directly.
 #
+# THREAD_OPERATOR registers that Git operator for the thread, as the workflow: pass the
+# handle from the workflow's configuration, which the operator reviewed. The prompt
+# tells the agent to wait for it before its first git command. Without it the thread
+# has no operator, and the git shim refuses its commits and pushes.
+# OUTPUT_SCHEMA is a JSON Schema file for the agent's result; the agent is also asked
+# for the result as its last line, `RESULT: <json>`, which t3-thread-wait reads with
+# READ_RESULT: "true".
+#
 # Exposes THREAD_ID, LINK, and CREATED as step outputs.
-description: Start or reuse a T3 Code thread in a project without a Git operator
+description: Start or reuse a T3 Code thread in a project, with no Git operator unless one is given
 
 shell: bash
 
@@ -21,6 +29,8 @@ params:
   - THREAD_ID: ""
   - THREAD_ID_FALLBACK: "true"
   - BANNER: ""
+  - THREAD_OPERATOR: ""  # Git operator handle to register for the thread; none by default
+  - OUTPUT_SCHEMA: ""  # JSON Schema file for the agent's result
 
 timeout_sec: 120
 
@@ -44,6 +54,8 @@ steps:
       [ "${THREAD_ID_FALLBACK:-}" = false ] && args+=(--no-thread-id-fallback)
       [ "${SEND_MESSAGE_IF_EXISTS:-}" = true ] && args+=(--send-message-if-exists)
       [ -n "${BANNER:-}" ] && args+=(--banner "${BANNER}")
+      [ -n "${THREAD_OPERATOR:-}" ] && args+=(--operator "${THREAD_OPERATOR}")
+      [ -n "${OUTPUT_SCHEMA:-}" ] && args+=(--output-schema "${OUTPUT_SCHEMA}")
       if [ -n "${MESSAGE_B64:-}" ]; then
         printf '%s' "${MESSAGE_B64}" | base64 --decode | t3-thread-start "${args[@]}" --message -
       else
