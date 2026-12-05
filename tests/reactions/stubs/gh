@@ -4,6 +4,10 @@
 #                 STUB_GH_DISPATCH_FAIL is set
 #   run view:     in_progress until $STUB_STATE/run-done exists, then completed with
 #                 $STUB_GH_CONCLUSION [success]
+#   api:          the commits, compares and pull requests in $STUB_STATE/github.json,
+#                 {"owner/repo": {"commits": {SHA: [branch, ...]},
+#                                 "pulls": {"N": {"ref": branch, "sha": SHA}}}},
+#                 filtered by --jq; anything else there is not found
 set -euo pipefail
 printf 'gh %s\n' "$*" >>"$STUB_STATE/gh.log"
 case "$1 $2" in
@@ -20,6 +24,28 @@ case "$1 $2" in
             touch "$STUB_STATE/run-done"
             echo '{"status":"in_progress","conclusion":""}'
         fi
+        ;;
+    api\ *)
+        path=$2 filter=.
+        [ "${3:-}" = --jq ] && filter=$4
+        gh=$(cat "$STUB_STATE/github.json" 2>/dev/null || echo '{}')
+        found=$(jq -c --arg p "$path" '
+            ($p | capture("^repos/(?<repo>[^/]+/[^/]+)/(?<kind>[^/]+)/(?<rest>.+)$")) as $m
+            | .[$m.repo] as $r
+            | if $r == null then null
+              elif $m.kind == "commits" then
+                  if $r.commits[$m.rest] then {sha: $m.rest} else null end
+              elif $m.kind == "compare" then
+                  ($m.rest | capture("^(?<base>[^.]+)\\.\\.\\.(?<head>.+)$")) as $c
+                  | if ($r.commits[$c.base] | not)
+                       or ([$r.commits[] | .[]] | index($c.head) | not) then null
+                    elif ($r.commits[$c.base] | index($c.head)) then {status: "ahead"}
+                    else {status: "diverged"} end
+              elif $m.kind == "pulls" then
+                  ($r.pulls[$m.rest] // null) | if . then {head: .} else null end
+              else null end' <<<"$gh")
+        [ "$found" != null ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+        jq -r "$filter" <<<"$found"
         ;;
     *) echo "gh stub: unexpected $*" >&2; exit 2 ;;
 esac

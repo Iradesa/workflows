@@ -2,7 +2,7 @@
 # Waits for a T3 Code thread's run to end: t3-thread-start returns once T3 accepts the
 # thread, not when its work is done.
 #
-# Usage: t3-thread-wait THREAD_ID
+# Usage: t3-thread-wait [--result] THREAD_ID
 #
 # Environment: T3_THREAD_WAIT_TIMEOUT seconds [3600], T3_THREAD_WAIT_INTERVAL seconds [30]
 #
@@ -15,9 +15,28 @@
 # Exits 1 when the thread ended failed, interrupted, cancelled or rolled back, when it
 # is not completed by the timeout (still running, or waiting on someone), or when
 # `t3 thread show` fails three times in a row.
+#
+# --result, for an agent step, reads the agent's result as well and ends on more:
+#   - a pending request (`pendingRequestCount` above zero): the thread waits on a person,
+#     and nobody watches an unattended run, so it fails then and not at the timeout;
+#   - no result: the reply's last non-blank line is not `RESULT: <json object>`;
+#   - a reported failure: the result's `status` is `failed` (its `reason` says why);
+#   - a claim not on GitHub as reported, checked with `gh api`:
+#       commits:       [{"repository": "owner/name", "sha": "<40 hex>", "branch": "<name>"?}]
+#                      the commit exists, and is on the branch when one is named
+#       pull_requests: [{"repository": "owner/name", "number": <n>, "branch"?, "sha"?}]
+#                      the pull request exists, and its head is that branch and sha
+#                      when they are named
+# Any other field, and any other `status`, is the caller's. The result is the
+# `RESULT:` line, not `t3 thread start --output-schema`'s output: `t3 thread show` does
+# not return that. It is saved, as one line of JSON, to a file of its own beside the
+# reply, and RESULT_FILE names it; on a result that fails a check the file and the
+# KEY=value lines are still printed.
 set -euo pipefail
 
-[ $# -eq 1 ] && [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait THREAD_ID" >&2; exit 2; }
+result=false
+[ "${1:-}" = --result ] && { result=true; shift; }
+[ $# -eq 1 ] && [[ "$1" =~ ^[A-Za-z0-9._:%-]+$ ]] || { echo "usage: t3-thread-wait [--result] THREAD_ID" >&2; exit 2; }
 id=$1
 timeout=${T3_THREAD_WAIT_TIMEOUT:-3600} interval=${T3_THREAD_WAIT_INTERVAL:-30}
 # Times in microseconds since boot, from /proc/uptime: a monotonic clock, so setting the
@@ -40,6 +59,11 @@ while :; do
             failed|interrupted|cancelled|rolled_back)
                 echo "thread $id ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
         esac
+        if $result; then
+            pending=$(jq -r '.thread.pendingRequestCount // 0' <<<"$shown")
+            [[ "$pending" =~ ^[0-9]+$ ]] && [ "$pending" -eq 0 ] \
+                || { echo "thread $id waits on a person: $pending pending request(s)" >&2; exit 1; }
+        fi
     else
         misses=$((misses + 1))
         [ "$misses" -lt 3 ] || { echo "thread $id: t3 thread show failed $misses times in a row" >&2; exit 1; }
@@ -56,6 +80,50 @@ mkdir -p "$dir"
 # message exactly, with no newline added.
 reply=$(mktemp --suffix=.md "$dir/$id.XXXXXX")
 jq -j '.messages[-1].text // ""' <<<"$shown" >"$reply"
-echo "STATUS=$status"
-echo "CREATED_AT=$(jq -r '.thread.createdAt // ""' <<<"$shown")"
-echo "REPLY_FILE=$reply"
+print_result() {
+    echo "STATUS=$status"
+    echo "CREATED_AT=$(jq -r '.thread.createdAt // ""' <<<"$shown")"
+    echo "REPLY_FILE=$reply"
+    if $result; then echo "RESULT_FILE=${result_file:-}"; fi
+}
+$result || { print_result; exit 0; }
+
+# --result: read the agent's result and check what it claims
+bad() { echo "thread $id: $*" >&2; print_result; exit 1; }
+last=$(sed -e 's/[[:space:]]*$//' -e '/^$/d' "$reply" | tail -n 1)
+[[ "$last" == RESULT:* ]] || bad "its last reply carries no result: the last line is not RESULT: <json>"
+result_file=$(mktemp --suffix=.json "$dir/$id.result.XXXXXX")
+jq -ce 'if type == "object" then . else error("not an object") end' <<<"${last#RESULT:}" \
+    >"$result_file" 2>/dev/null || { rm -f "$result_file"; result_file=""; bad "its RESULT is not a JSON object"; }
+if jq -e '.status == "failed"' "$result_file" >/dev/null; then
+    bad "the agent reported a failure: $(jq -r '.reason // "no reason given"' "$result_file")"
+fi
+jq -e '[(.commits // []), (.pull_requests // [])] | all(type == "array" and all(type == "object"))' \
+    "$result_file" >/dev/null || bad "its commits and pull_requests must be lists of objects"
+
+repo_re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' sha_re='^[0-9a-f]{40}$' branch_re='^[A-Za-z0-9._/-]+$'
+# Fields joined by the unit separator, which, unlike a tab, keeps an empty field
+while IFS=$'\x1f' read -r repo sha branch; do
+    claim="commit $sha in $repo${branch:+ on $branch}"
+    [[ "$repo" =~ $repo_re && "$sha" =~ $sha_re ]] && { [ -z "$branch" ] || [[ "$branch" =~ $branch_re ]]; } \
+        || bad "it claims $claim, which is not a repository, full sha and branch name"
+    if [ -n "$branch" ]; then
+        # The commit is on the branch when the branch is the commit or ahead of it
+        seen=$(gh api "repos/$repo/compare/$sha...$branch" --jq .status </dev/null 2>&1) \
+            || bad "it claims $claim, and GitHub has no such commit or branch: $seen"
+        [[ "$seen" == identical || "$seen" == ahead ]] || bad "it claims $claim, and the branch does not hold it ($seen)"
+    else
+        seen=$(gh api "repos/$repo/commits/$sha" --jq .sha </dev/null 2>&1) && [ "$seen" = "$sha" ] \
+            || bad "it claims $claim, and GitHub has no such commit: $seen"
+    fi
+done < <(jq -r '(.commits // [])[] | [.repository, .sha, .branch] | map(. // "" | tostring) | join("\u001f")' "$result_file")
+while IFS=$'\x1f' read -r repo number branch sha; do
+    claim="pull request $repo#$number${branch:+ from $branch}${sha:+ at $sha}"
+    [[ "$repo" =~ $repo_re && "$number" =~ ^[1-9][0-9]*$ ]] || bad "it claims $claim, which is not a repository and number"
+    seen=$(gh api "repos/$repo/pulls/$number" --jq '[.head.ref, .head.sha] | join(" ")' </dev/null 2>&1) \
+        || bad "it claims $claim, and GitHub has no such pull request: $seen"
+    read -r head_ref head_sha <<<"$seen"
+    [ -z "$branch" ] || [ "$branch" = "$head_ref" ] || bad "it claims $claim, and its head is $head_ref"
+    [ -z "$sha" ] || [ "$sha" = "$head_sha" ] || bad "it claims $claim, and its head is at $head_sha"
+done < <(jq -r '(.pull_requests // [])[] | [.repository, .number, .branch, .sha] | map(. // "" | tostring) | join("\u001f")' "$result_file")
+print_result

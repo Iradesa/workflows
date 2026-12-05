@@ -6,12 +6,19 @@
 # Exposes STATUS, CREATED_AT and REPLY_FILE as step outputs. REPLY_FILE holds the
 # thread's latest message; read it in the caller's shell (see bin/t3-thread-wait), as
 # Dagu trims and expands text passed as a value.
-description: Wait for a T3 Code thread to complete and save its reply
+#
+# READ_RESULT: "true" is for an agent step. It also fails on a pending request, on a reply
+# whose last line is not `RESULT: <json object>`, on a result whose `status` is `failed`,
+# and on a commit or pull request in the result's `commits` or `pull_requests` that is
+# not on GitHub as reported (bin/t3-thread-wait has the format). RESULT_FILE then holds
+# the result object, as one line of JSON.
+description: Wait for a T3 Code thread to complete and save its reply, and its result when asked
 
 params:
   - THREAD_ID: ""
   - TIMEOUT_SEC: "3600"
   - INTERVAL_SEC: "30"
+  - READ_RESULT: "false"  # "true": read and check the agent's RESULT line (bin/t3-thread-wait --result)
 
 overlap_policy: all
 
@@ -23,7 +30,12 @@ steps:
     env:
       - T3_THREAD_WAIT_TIMEOUT: ${TIMEOUT_SEC}
       - T3_THREAD_WAIT_INTERVAL: ${INTERVAL_SEC}
-    run: t3-thread-wait "$THREAD_ID"
+    run: |
+      if [ "${READ_RESULT}" = true ]; then
+        t3-thread-wait --result "$THREAD_ID"
+      else
+        t3-thread-wait "$THREAD_ID"
+      fi
   - name: status
     depends: [wait]
     output: STATUS
@@ -39,3 +51,8 @@ steps:
     output: REPLY_FILE
     run: |
       printf '%s\n' "${RESULT}" | awk -F= '$1 == "REPLY_FILE" { sub(/^[^=]*=/, ""); print; exit }'
+  - name: result_file
+    depends: [wait]
+    output: RESULT_FILE
+    run: |
+      printf '%s\n' "${RESULT}" | awk -F= '$1 == "RESULT_FILE" { sub(/^[^=]*=/, ""); print; exit }'
