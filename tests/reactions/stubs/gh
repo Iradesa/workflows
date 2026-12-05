@@ -9,6 +9,8 @@
 #                 with STUB_GH_IGNORE_TERM it ignores SIGTERM, as does its sleep, and
 #                 writes its pid to $STUB_STATE/gh.pid. STUB_GH_LINGER=N leaves a child
 #                 (sleep N) holding its output after it exits, its pid in gh-linger.pid.
+#                 STUB_GH_DELAYED=N writes half its answer and exits, and a child writes
+#                 the rest N seconds later.
 #                 {"owner/repo": {"branches": {NAME: TIP_SHA},
 #                                 "commits": {SHA: [each branch that holds it]},
 #                                 "pulls": {"N": {"ref": NAME, "sha": SHA}}}}
@@ -59,7 +61,14 @@ case "$1 $2" in
                   ($r.pulls[$m.rest] // null) | if . then {head: .} else null end
               else null end' <<<"$gh")
         [ "$found" != null ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-        jq -r "$filter" <<<"$found"
+        answer=$(jq -r "$filter" <<<"$found")
+        if [ -n "${STUB_GH_DELAYED:-}" ]; then
+            half=$(( ${#answer} / 2 ))
+            printf %s "${answer:0:half}"
+            (sleep "$STUB_GH_DELAYED"; printf '%s\n' "${answer:half}") &
+        else
+            printf '%s\n' "$answer"
+        fi
         ;;
     *) echo "gh stub: unexpected $*" >&2; exit 2 ;;
 esac

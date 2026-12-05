@@ -15,7 +15,9 @@
 #                                    STUB_T3_LINGER=N leaves a child (sleep N) holding
 #                                    its output after it exits, its pid in t3-linger.pid;
 #                                    STUB_T3_EXEC_SLEEP=N writes t3.pid and becomes
-#                                    sleep N, as a read that hangs
+#                                    sleep N, as a read that hangs; STUB_T3_DELAYED=N
+#                                    writes half its answer and exits, and a child
+#                                    writes the rest N seconds later
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
 #   thread send ID -                 saves stdin to send.message
@@ -49,10 +51,17 @@ case "$1 $2" in
         # Exactly, trailing newlines included: --rawfile, not a command substitution
         if [ -n "${STUB_T3_REPLY_FILE:-}" ]; then reply=$STUB_T3_REPLY_FILE; else
             reply="$STUB_STATE/reply.$id.$$"; printf %s "${STUB_T3_REPLY:-Done.}" >"$reply"; fi
-        jq --arg id "$id" --arg s "$status" --rawfile reply "$reply" --argjson pending "${STUB_T3_PENDING:-0}" \
+        answer=$(jq --arg id "$id" --arg s "$status" --rawfile reply "$reply" --argjson pending "${STUB_T3_PENDING:-0}" \
             '{thread: ((.[] | select(.threadId == $id)) + {status: $s, createdAt: "2026-11-29T01:00:00.000Z",
                                                             pendingRequestCount: $pending}),
-              error: null, messages: [{role: "assistant", text: $reply}]}' "$threads"
+              error: null, messages: [{role: "assistant", text: $reply}]}' "$threads")
+        if [ -n "${STUB_T3_DELAYED:-}" ]; then
+            half=$(( ${#answer} / 2 ))
+            printf %s "${answer:0:half}"
+            (sleep "$STUB_T3_DELAYED"; printf '%s\n' "${answer:half}") &
+        else
+            printf '%s\n' "$answer"
+        fi
         ;;
     "thread start")
         shift 2

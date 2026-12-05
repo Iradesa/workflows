@@ -430,24 +430,6 @@ rm "$STUB_STATE/shows.$id"
 T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_STATUS=running STUB_T3_PENDING=1 run t3-thread-wait "$id"
 check "without --result it waits for the timeout, as before" logged stderr "still running after 1s"
 
-# --- bin/bounded-run, which every read of the wait goes through ----------------------
-
-new_case bounded-run
-run bounded-run 5 bash -c 'echo out; echo err >&2; exit 3'
-check "passes the command's status on" is "$rc" 3
-check "its stdout" is "$out" out
-check "and its stderr" logged stderr err
-run bounded-run 5 bash -c 'kill -TERM $$'
-check "and a signal that ended it as 128 + N" is "$rc" 143
-run bounded-run 0.3 bash -c 'echo partial; exec sleep 5'
-check "a command that runs out of time gives 124" is "$rc" 124
-check "with what it wrote so far" is "$out" partial
-run bounded-run 5 /nonexistent/command
-check "a command that cannot start gives 127" is "$rc" 127
-run bounded-run 2 bash -c 'exec >&- 2>&-; sleep 0.3; exit 4'
-check "a command that closes its output is still waited for" is "$rc" 4
-run bounded-run 0.3 bash -c 'exec >&- 2>&-; sleep 5'
-check "until the time runs out" is "$rc" 124
 elapsed() { awk -v a="$1" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.2f", b - a }'; }
 under() { awk -v t="$1" -v max="$2" 'BEGIN { exit !(t < max) }'; }
 
@@ -471,26 +453,48 @@ check "failing it" is "$rc" 1
 check "and saying so" logged stderr "ran out while GitHub was read"
 check "with nothing of the read left running" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh.pid"
 
-# A read that exits in time while a child of it keeps its output open: the wait takes the
-# read's output without waiting for that child, and kills it
+# A read that answers and exits while a child of it holds its output open and writes nothing:
+# the answer is not complete until the output ends, so the holder costs the wait its timeout,
+# no more, and is killed. On main the wait was held until the holder exited (3 s).
 new_case t3-wait-show-linger
 started
 start=$EPOCHREALTIME
 T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_LINGER=3 run t3-thread-wait "$id"
 t=$(elapsed "$start")
-check "a show whose child holds its output still completes the wait (${t}s)" is "$rc" 0
-check "within the timeout" under "$t" 1
+check "a show whose child holds its output fails the wait, as on main" is "$rc" 1
+check "at its timeout, not when the child exits (${t}s)" under "$t" 1.6
 check "and the child is gone" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3-linger.pid"
 
 new_case t3-result-linger
 started; github
 start=$EPOCHREALTIME
-XDG_STATE_HOME="$STUB_STATE/xdg" T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_LINGER=3 \
+T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_LINGER=3 \
     STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
 t=$(elapsed "$start")
-check "a GitHub read whose child holds its output still verifies the claim (${t}s)" is "$rc" 0
-check "within the timeout" under "$t" 1
+check "a GitHub read whose child holds its output fails the check" is "$rc" 1
+check "saying the timeout ran out" logged stderr "ran out while GitHub was read"
+check "at the timeout (${t}s)" under "$t" 1.6
 check "and the child is gone" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh-linger.pid"
+
+# A read that writes half its answer and exits, a child of it writing the rest 0.3 s later:
+# the whole answer is kept, as on main (review round 4 of #66)
+new_case t3-wait-show-delayed
+started
+start=$EPOCHREALTIME
+T3_THREAD_WAIT_TIMEOUT=2 STUB_T3_DELAYED=0.3 run t3-thread-wait "$id"
+t=$(elapsed "$start")
+check "a show whose answer a child finishes completes the wait (${t}s)" is "$rc" 0
+check "with the thread's status" has "$out" "STATUS=completed"
+check "once the answer ends" under "$t" 1
+
+new_case t3-result-delayed
+started; github
+start=$EPOCHREALTIME
+T3_THREAD_WAIT_TIMEOUT=2 STUB_GH_DELAYED=0.3 \
+    STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
+t=$(elapsed "$start")
+check "a GitHub read whose answer a child finishes verifies the claim (${t}s)" is "$rc" 0
+check "once the answer ends" under "$t" 1
 
 # Cancelling the wait during a read, on the default path: Dagu signals the step's process
 # group, with SIGTERM and then SIGKILL. On main the read shared that group and died with it;

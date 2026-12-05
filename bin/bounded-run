@@ -1,185 +1,265 @@
 #!/usr/bin/env python3
-"""bounded-run SECONDS CMD [ARG...]: run CMD, giving it SECONDS at most, and leave nothing.
+"""bounded-run SECONDS CMD [ARG...]: run CMD, a read, within SECONDS, and deliver its output.
 
-CMD runs in a process group of its own, with its stdout and stderr on pipes that only
-this process holds. The output is collected here and written to this process's
-own stdout and stderr once CMD is done, so a caller reading it, such as bash's `$(...)`,
-waits on this process alone and never on a pipe that a child of CMD still holds.
+Used by t3-thread-wait for each read it makes, so that the wait's deadline holds. Needs
+Linux 5.3 or later (pidfds) and Python 3.9 or later.
 
-- CMD done in time: once CMD has exited and its output has ended, or, if a child of CMD
-  still holds the output 0.1 s after CMD exited, without waiting for that child. Exits
-  with CMD's status (128 + N when a signal N ended it).
-- SECONDS ran out: exits 124, with whatever CMD wrote so far.
-- SIGTERM, SIGINT or SIGHUP here, as when the caller is cancelled: this process ends by
-  the same signal, as CMD would have had it shared the caller's process group.
-- This process killed outright, as Dagu does to a step it cancels, with SIGKILL to the
-  step's process group: a guard in CMD's group, started first and told by the kernel
-  when this process dies (PR_SET_PDEATHSIG), kills the whole group, itself included.
+Contract
+--------
+Processes. CMD runs as a child of bounded-run, in the caller's process group, as it would
+without bounded-run; bounded-run makes itself the subreaper of CMD's descendants, so a
+descendant whose parent exits stays a descendant of bounded-run.
+- At the deadline, or when bounded-run gets SIGTERM, SIGINT or SIGHUP, it kills CMD and
+  every live descendant with SIGKILL, whatever session or group a descendant is in, and
+  reaps CMD. Each kill goes through a pidfd opened on a process confirmed to be a
+  descendant, so a process ID that has been released and reused is never signalled.
+- When CMD finishes in time, descendants that no longer hold its output are left alone,
+  as they would be without bounded-run.
+- When bounded-run itself is killed outright (SIGKILL), it can do nothing. CMD, and any
+  descendant still in the caller's process group, then die only if the same signal reaches
+  that group, as it does when Dagu ends a step: Dagu kills the step's process group. A
+  descendant in a session or group of its own survives that. This is a limit, not a
+  promise, and it is the same as without bounded-run.
 
-In each case the whole group is killed with SIGKILL, so a CMD that ignores SIGTERM, or a
-child it left behind, cannot outlive this process; in the first three, CMD is also reaped
-before this process ends.
+Output. CMD's stdout and stderr go to pipes that only bounded-run holds, so a caller
+reading bounded-run's output, such as bash's `$(...)`, never waits on a descendant of CMD.
+Everything CMD and its descendants write before the output ends (end of file on both
+pipes) or the deadline is delivered to bounded-run's own stdout and stderr, stdout first.
+The output counts as complete only when both pipes have ended and CMD has exited.
 
-Used by t3-thread-wait for each read it makes, so its deadline holds. Needs Python 3.11 or
-later (Popen's process_group) and Linux (prctl).
+Time. All of it is measured from bounded-run's start on a monotonic clock.
+- start: setting up and starting CMD is a fork and an exec, with no waiting on anything;
+- read: until CMD has exited and its output has ended, or SECONDS have passed;
+- kill and reap: at most CLEANUP (0.3 s) after the deadline or the cancellation; a
+  process the kernel cannot kill in that time (uninterruptible sleep) is left unreaped;
+- write-out: until SECONDS + CLEANUP have passed.
+So bounded-run returns no later than SECONDS + 0.3 s after it starts.
+
+Exit status, the first that applies:
+- 128 + N (by the signal itself): it got signal N (SIGTERM, SIGINT or SIGHUP), at any
+  point, including before CMD started or after CMD was reaped; output not yet written is
+  dropped;
+- 2: usage; 125: Linux does not support what this contract rests on (a subreaper,
+  pidfds), checked before CMD is started; 127: CMD could not be started;
+- 141: its stdout was closed, whatever the size of the output (as a process killed by
+  SIGPIPE);
+- 124: SECONDS ran out, before the read was complete or before the output was written;
+- otherwise CMD's own status, 128 + N when signal N ended it.
 """
 
 from __future__ import annotations
 
 import ctypes
 import os
+import select
 import selectors
 import signal
 import subprocess
 import sys
 import time
 
-GRACE = 0.1  # how long the output may stay open after CMD itself has exited
-DRAIN = 0.1  # how long to read what is left once the group is killed
+CLEANUP = 0.3  # after the deadline or a cancellation: for killing, reaping and writing
+TICK = 0.05  # how often a waiting loop looks at a pending cancellation
+PR_SET_CHILD_SUBREAPER = 36
+CANCELS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
-PR_SET_PDEATHSIG = 1
-
-guard: subprocess.Popen[bytes] | None = None
-proc: subprocess.Popen[bytes] | None = None
-cancelled = 0
+cancelled = 0  # the signal that cancelled bounded-run; set by the handler, acted on by the loops
 
 
-def run_guard(parent: int) -> int:
-    """The guard: leads CMD's process group, and kills all of it once `parent` is gone."""
-    def end(*_: object) -> None:
-        os.killpg(0, signal.SIGKILL)
-
-    signal.signal(signal.SIGUSR1, end)
-    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGUSR1)
-    if os.getppid() != parent:  # died before the line above
-        end()
-    sys.stdout.write("ready\n")
-    sys.stdout.close()
-    while True:
-        signal.pause()
+def on_cancel(signum: int, _frame: object) -> None:
+    global cancelled
+    cancelled = cancelled or signum  # no work here: the loops act on it, so nothing interleaves
 
 
-def kill_group() -> None:
-    """SIGKILL CMD's whole group, the guard included. The guard leads it and is not reaped
-    before this, so the group's id is still its own."""
-    if guard is None:
-        return
+def say(message: str) -> None:
     try:
-        os.killpg(guard.pid, signal.SIGKILL)
-    except ProcessLookupError:
+        os.write(2, f"bounded-run: {message}\n".encode())
+    except OSError:
         pass
 
 
-def reap() -> None:
-    # Not Popen.wait, whose lock code interrupted by a signal may hold
-    for p in (proc, guard):
-        if p is not None:
-            try:
-                os.waitpid(p.pid, 0)
-            except ChildProcessError:
-                pass
-
-
 def die_by(signum: int) -> None:
-    kill_group()
-    reap()
+    """End bounded-run by `signum`, as its default action would have."""
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
-    sys.exit(128 + signum)  # not reached
+    os._exit(128 + signum)  # not reached
 
 
-def on_signal(signum: int, _frame: object) -> None:
-    global cancelled
-    if guard is None or proc is None:  # still starting: finish that, then end the same way
-        cancelled = signum
-        return
-    die_by(signum)
+def parent_of(pid: int) -> tuple[int, bytes] | None:
+    """A process's parent and state, from /proc, or None when it is gone."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    fields = stat[stat.rindex(b")") + 2:].split()
+    return int(fields[1]), fields[0]
 
 
-def exited(pid: int) -> bool:
-    """Whether CMD has exited, without reaping it."""
-    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+def is_descendant(pid: int, me: int) -> bool:
+    seen = set()
+    while pid not in seen:
+        seen.add(pid)
+        found = parent_of(pid)
+        if found is None:
+            return False
+        pid = found[0]
+        if pid == me:
+            return True
+        if pid <= 1:
+            return False
+    return False
+
+
+def live_descendants(me: int) -> list[int]:
+    pids = []
+    for name in os.listdir("/proc"):
+        if name.isdigit() and int(name) != me:
+            found = parent_of(int(name))
+            if found and found[1] not in (b"Z", b"X") and is_descendant(int(name), me):
+                pids.append(int(name))
+    return pids
+
+
+def kill_descendants(end: float) -> None:
+    """SIGKILL every live descendant until none is left or `end` passes."""
+    me = os.getpid()
+    while time.monotonic() < end:
+        pids = live_descendants(me)
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                fd = os.pidfd_open(pid)
+            except OSError:
+                continue  # gone already
+            try:
+                # The pidfd names one process for good; it is ours if the pid still is
+                if is_descendant(pid, me):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        time.sleep(0.01)
+
+
+def reap(pid: int, end: float) -> int | None:
+    """Wait for `pid` until `end`; its wait status, or None."""
+    while True:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return None
+        if done:
+            return status
+        if time.monotonic() >= end:
+            return None
+        time.sleep(0.01)
+
+
+def deliver(fd: int, data: bytes, end: float) -> str:
+    """Write `data` to `fd` by `end`: "ok", "closed" or "late". Each write is at most
+    PIPE_BUF bytes to a pipe select reports writable, so none blocks."""
+    view = memoryview(data)
+    while view:
+        if cancelled:
+            die_by(cancelled)
+        left = end - time.monotonic()
+        if left <= 0:
+            return "late"
+        try:
+            _, ready, _ = select.select([], [fd], [], min(left, TICK))
+            if ready:
+                view = view[os.write(fd, view[:select.PIPE_BUF]):]
+        except BlockingIOError:
+            continue
+        except OSError:  # EPIPE, or a closed descriptor
+            return "closed"
+    return "ok"
 
 
 def main(argv: list[str]) -> int:
-    global guard, proc
-    if argv[:1] == ["--guard"]:
-        return run_guard(int(argv[1]))
-    if len(argv) < 2:
-        print("usage: bounded-run SECONDS CMD [ARG...]", file=sys.stderr)
-        return 2
-    deadline = time.monotonic() + float(argv[0])
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, on_signal)
-    # The guard first, leading a new process group, so that CMD is never in it unguarded
-    guard = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--guard", str(os.getpid())],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             process_group=0)
-    if guard.stdout.readline() != b"ready\n":
-        print("bounded-run: its guard did not start", file=sys.stderr)
-        kill_group()
-        reap()
-        return 125
-    guard.stdout.close()
     try:
-        proc = subprocess.Popen(argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                process_group=guard.pid)
-    except OSError as exc:
-        print(f"bounded-run: {argv[1]}: {exc}", file=sys.stderr)
-        kill_group()
-        reap()
-        return 127
-    if cancelled:
-        die_by(cancelled)
+        seconds = float(argv[0])
+        command = argv[1:]
+        assert command and seconds >= 0
+    except (IndexError, ValueError, AssertionError):
+        say("usage: bounded-run SECONDS CMD [ARG...]")
+        return 2
+    deadline = time.monotonic() + seconds
+    end = deadline + CLEANUP
+    for signum in CANCELS:
+        signal.signal(signum, on_cancel)
 
+    # Fail closed: without these the contract does not hold, so CMD is not started
+    try:
+        if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
+        os.close(os.pidfd_open(os.getpid()))
+    except (OSError, AttributeError) as exc:
+        if cancelled:
+            die_by(cancelled)
+        say(f"this system cannot keep the contract: {exc}")
+        return 125
+
+    try:
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        if cancelled:
+            die_by(cancelled)
+        say(f"{command[0]}: {exc.strerror}")
+        return 127
+
+    pidfd = os.pidfd_open(proc.pid)  # readable once CMD exits; CMD is not reaped before then
+    output = {proc.stdout: [], proc.stderr: []}
     sel = selectors.DefaultSelector()
-    out: dict[int, list[bytes]] = {proc.stdout.fileno(): [], proc.stderr.fileno(): []}
     for f in (proc.stdout, proc.stderr):
         os.set_blocking(f.fileno(), False)
         sel.register(f, selectors.EVENT_READ)
+    sel.register(pidfd, selectors.EVENT_READ)
 
-    def read_ready(wait: float) -> None:
-        for key, _ in sel.select(max(0.0, wait)):
-            data = os.read(key.fd, 65536)
-            if data:
-                out[key.fd].append(data)
-            else:
-                sel.unregister(key.fileobj)
-
-    timed_out = False
-    exited_at = None
-    while True:
-        now = time.monotonic()
-        if now >= deadline:
+    exited = timed_out = False
+    while not exited or len(sel.get_map()) > 0:
+        if cancelled:
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
             timed_out = True
             break
-        if exited_at is None and exited(proc.pid):
-            exited_at = now
-        if not sel.get_map():  # its output has ended: done once CMD has exited
-            if exited_at is not None:
-                break
-            time.sleep(min(deadline - now, 0.05))
-        elif exited_at is not None and now - exited_at >= GRACE:
-            break  # a child of CMD holds the output; CMD's own part is in the pipe
-        else:
-            read_ready(min(deadline - now, 0.05))
-    kill_group()
-    end = time.monotonic() + DRAIN
-    while sel.get_map() and time.monotonic() < end:
-        read_ready(end - time.monotonic())
-    code = proc.wait()
-    guard.wait()
+        for key, _ in sel.select(min(left, TICK)):
+            if key.fileobj == pidfd:
+                exited = True
+                sel.unregister(pidfd)
+                continue
+            data = os.read(key.fd, 65536)
+            if data:
+                output[key.fileobj].append(data)
+            else:
+                sel.unregister(key.fileobj)
+    sel.close()
 
-    for stream, fd in ((sys.stdout.buffer, proc.stdout.fileno()), (sys.stderr.buffer, proc.stderr.fileno())):
-        try:
-            stream.write(b"".join(out[fd]))
-            stream.flush()
-        except BrokenPipeError:
-            pass
-    if timed_out:
+    if cancelled or timed_out:
+        kill_descendants(end)
+    status = reap(proc.pid, end)
+    proc.returncode = 0  # reaped here, not by Popen
+    os.close(pidfd)
+    if cancelled:
+        die_by(cancelled)
+
+    delivered = deliver(1, b"".join(output[proc.stdout]), end)
+    deliver(2, b"".join(output[proc.stderr]), end)  # best effort: stderr is diagnostics
+    if cancelled:
+        die_by(cancelled)
+    if delivered == "closed":
+        return 141
+    if timed_out or delivered == "late" or status is None:
         return 124
-    return code if code >= 0 else 128 - code
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return os.WEXITSTATUS(status)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    # os._exit: no interpreter shutdown, so no late flush of a closed stdout
+    os._exit(main(sys.argv[1:]))
