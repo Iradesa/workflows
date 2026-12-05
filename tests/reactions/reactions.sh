@@ -16,6 +16,11 @@ scratch="$(mktemp -d)"
 trap '[ -n "${KEEP_SCRATCH:-}" ] || rm -rf "$scratch"' EXIT
 export DAGU_HOME="$scratch/dagu"
 export PATH="$root/tests/reactions/stubs:$root/bin:$PATH"
+# Every state path the scripts derive (t3-thread-start's title locks, t3-thread-wait's
+# replies) is under the scratch directory; cases that set their own stay inside it too.
+real_state="${XDG_STATE_HOME:-$HOME/.local/state}"
+export XDG_STATE_HOME="$scratch/state"
+touch "$scratch/started"
 export GH_WORKFLOW_RUN_INTERVAL=0
 
 failures=0
@@ -86,13 +91,13 @@ for p in /p proj-id; do
 done
 wait
 check "concurrent callers with one title start one thread" is "$(wc -l <"$STUB_STATE/starts.log")" 1
-unset XDG_STATE_HOME
+export XDG_STATE_HOME="$scratch/state"  # back to the suite's own
 
 new_case t3-link
 export XDG_STATE_HOME="$STUB_STATE/xdg"
 run bash -c 'printf "Go.\n" | t3-thread-start --project /p --title "a title"'
 check "a new thread's link comes from thread show" has "$out" "LINK=https://t3/thread-0"
-unset XDG_STATE_HOME
+export XDG_STATE_HOME="$scratch/state"  # back to the suite's own
 
 # --- t3-thread-wait ---------------------------------------------------------------
 
@@ -580,6 +585,12 @@ env:
 EOT
     printf 'skip_examples: true\npaths:\n  base_config: %s\n  dags_dir: %s\n  alt_dags_dir: %s\n  data_dir: %s\n  log_dir: %s\n' \
         "$STUB_STATE/base.yml" "$STUB_STATE/dags" "$root/sub-dags" "$STUB_STATE/data" "$STUB_STATE/logs" >"$STUB_STATE/config.yml"
+    # As in t3-wait-dagu (#65): a failed test run must not reach the workspace's triage
+    event_store=$(dagu config --config "$STUB_STATE/config.yml" --values --format json | jq -r '.[] | select(.key == "paths.event_store_dir") | .value')
+    if [[ "$event_store" != "$DAGU_HOME/logs/admin/events" ]]; then
+        echo "Refusing to run test DAG: event store is outside the test Dagu home: $event_store" >&2
+        exit 1
+    fi
     (cd "$STUB_STATE" && dagu start --config "$STUB_STATE/config.yml" "$STUB_STATE/dags/parent.yml" >"$STUB_STATE/dagu.out" 2>&1) || true
 }
 
@@ -752,6 +763,10 @@ case_name=sub-dags
 for dag in gh-workflow-run artifact-wait t3-thread-start t3-thread-wait release-watch-poll release-watch-route; do
     check "$dag.yml loads" dagu dry --config /dev/null "$root/sub-dags/$dag.yml"
 done
+
+case_name=state
+check "the suite wrote nothing to the real state directory" \
+    bash -c '[ -z "$(find "$1/t3-thread-wait" "$1/t3-thread-start" -newer "$2" 2>/dev/null)" ]' _ "$real_state" "$scratch/started"
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
