@@ -17,7 +17,8 @@
 #                                    STUB_T3_EXEC_SLEEP=N writes t3.pid and becomes
 #                                    sleep N, as a read that hangs; STUB_T3_DELAYED=N
 #                                    writes half its answer and exits, and a child
-#                                    writes the rest N seconds later
+#                                    writes the rest N seconds later; STUB_T3_STDERR_HOLD=N
+#                                    leaves a child (sleep N) holding only its stderr
 #   thread start ... P -             adds one with --title, saves stdin and argv;
 #                                    prints only its id, as t3 does
 #   thread send ID -                 saves stdin to send.message
@@ -42,6 +43,7 @@ case "$1 $2" in
         sleep "${STUB_T3_SHOW_DELAY:-0}"
         if [ -n "${STUB_T3_EXEC_SLEEP:-}" ]; then echo $$ >"$STUB_STATE/t3.pid"; exec sleep "$STUB_T3_EXEC_SLEEP"; fi
         if [ -n "${STUB_T3_LINGER:-}" ]; then sleep "$STUB_T3_LINGER" & echo $! >"$STUB_STATE/t3-linger.pid"; fi
+        if [ -n "${STUB_T3_STDERR_HOLD:-}" ]; then sleep "$STUB_T3_STDERR_HOLD" >/dev/null & fi
         jq -e --arg id "$id" 'any(.[]; .threadId == $id)' "$threads" >/dev/null \
             || { echo "t3: no thread $id" >&2; exit 1; }
         n=$(( $(cat "$STUB_STATE/shows.$id" 2>/dev/null || echo 0) + 1 ))

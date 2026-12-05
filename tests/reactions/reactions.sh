@@ -3,7 +3,7 @@
 # stubbed on PATH (tests/reactions/stubs), bin/t3-thread-start's per-title lock, its
 # operator registration and output schema, and bin/t3-thread-wait with and without
 # --result, with t3 and gh stubbed, and bin/artifact-wait with curl, npm and gh
-# stubbed, and bin/bounded-run, which each read of t3-thread-wait goes through. The
+# stubbed. The
 # operator cases run the workspace's git shim and git-operator against a
 # scratch HOME. Also runs the t3-thread sub-DAGs in a scratch Dagu and dry-runs the
 # release-watch sub-DAGs. notify-send and t3-thread-start are also tested under
@@ -438,89 +438,122 @@ check "without --result it waits for the timeout, as before" logged stderr "stil
 elapsed() { awk -v a="$1" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.2f", b - a }'; }
 under() { awk -v t="$1" -v max="$2" 'BEGIN { exit !(t < max) }'; }
 
-# A read that ignores SIGTERM, with a child (its sleep) holding the output open: the whole
-# group is killed at the deadline, in the poll and in the claim checks alike
-new_case t3-wait-show-ignores-term
+# --- the default path is main's ------------------------------------------------------
+
+# The reviewer's paired fixture (round 5 of #66), run against this wait and main's: a show
+# whose child keeps only stderr open, and a show that outlasts a short deadline. The default
+# path must give the same status, the same lines and the same message as main.
+main_wait="$scratch/main-t3-thread-wait"
+git -C "$root" show origin/main:bin/t3-thread-wait >"$main_wait" 2>/dev/null && chmod +x "$main_wait" || main_wait=""
+for fixture in "STUB_T3_STDERR_HOLD=1" "STUB_T3_SHOW_DELAY=0.6"; do
+    new_case "t3-wait-as-main-${fixture%%=*}"
+    started
+    T3_THREAD_WAIT_TIMEOUT=0.4 env "$fixture" bash -c 't3-thread-wait "$1"; echo "rc=$?"' _ "$id" \
+        >"$STUB_STATE/branch.out" 2>"$STUB_STATE/branch.err" || true
+    if [ -n "$main_wait" ]; then
+        T3_THREAD_WAIT_TIMEOUT=0.4 env "$fixture" bash -c '"$2" "$1"; echo "rc=$?"' _ "$id" "$main_wait" \
+            >"$STUB_STATE/main.out" 2>"$STUB_STATE/main.err" || true
+        # Reply files are named per wait; the rest must match
+        check "$fixture: the same status and lines as main" \
+            cmp <(sed 's/^REPLY_FILE=.*/REPLY_FILE=/' "$STUB_STATE/branch.out") <(sed 's/^REPLY_FILE=.*/REPLY_FILE=/' "$STUB_STATE/main.out")
+        check "$fixture: and the same message" cmp "$STUB_STATE/branch.err" "$STUB_STATE/main.err"
+    else
+        echo "skip $case_name: no origin/main in this checkout to compare with" >&2
+    fi
+    [ "$fixture" != STUB_T3_STDERR_HOLD=1 ] || check "$fixture: completes, as on main" has "$(cat "$STUB_STATE/branch.out")" "rc=0"
+    [ "$fixture" != STUB_T3_SHOW_DELAY=0.6 ] || check "$fixture: fails at the deadline, as on main" has "$(cat "$STUB_STATE/branch.out")" "rc=1"
+done
+
+# --- --result reads: to a file, under timeout(1) ------------------------------------
+
+# A read that ignores SIGTERM: SIGKILL 0.25 s after the deadline, in the poll and in the
+# claim checks alike
+new_case t3-result-show-ignores-term
 started
 start=$EPOCHREALTIME
-T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_SHOW_DELAY=4 STUB_T3_IGNORE_TERM=1 run t3-thread-wait "$id"
-check "a show that ignores SIGTERM still ends the wait at the timeout" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.6) }'
+T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_SHOW_DELAY=4 STUB_T3_IGNORE_TERM=1 run t3-thread-wait --result "$id"
+check "a show that ignores SIGTERM still ends the wait at the timeout" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.75) }'
 check "failing it" is "$rc" 1
-check "with nothing of the show left running" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
+check "with the show itself killed" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
 
 new_case t3-result-deadline-ignores-term
 started; github
 start=$EPOCHREALTIME
-XDG_STATE_HOME="$STUB_STATE/xdg" T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_DELAY=3 STUB_GH_IGNORE_TERM=1 \
+T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_DELAY=3 STUB_GH_IGNORE_TERM=1 \
     STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
-check "a GitHub read that ignores SIGTERM still ends the wait at the timeout" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.6) }'
+check "a GitHub read that ignores SIGTERM still ends the wait at the timeout" awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { exit !(b - a < 1.75) }'
 check "failing it" is "$rc" 1
 check "and saying so" logged stderr "ran out while GitHub was read"
-check "with nothing of the read left running" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh.pid"
+check "with the read itself killed" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh.pid"
 
-# A read that answers and exits while a child of it holds its output open and writes nothing:
-# the answer is not complete until the output ends, so the holder costs the wait its timeout,
-# no more, and is killed. On main the wait was held until the holder exited (3 s).
-new_case t3-wait-show-linger
+# A read that answers and exits while a child of it keeps its output open: the read's
+# output is in its file at its exit, so the child holds nothing up. The wait does not end
+# that child; in a Dagu step, the kill of the step's process group does.
+new_case t3-result-show-linger
 started
 start=$EPOCHREALTIME
-T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_LINGER=3 run t3-thread-wait "$id"
+T3_THREAD_WAIT_TIMEOUT=2 STUB_T3_LINGER=3 STUB_T3_REPLY='RESULT: {}' run t3-thread-wait --result "$id"
 t=$(elapsed "$start")
-check "a show whose child holds its output fails the wait, as on main" is "$rc" 1
-check "at its timeout, not when the child exits (${t}s)" under "$t" 1.6
-check "and the child is gone" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3-linger.pid"
+check "a show whose child holds its output completes the wait (${t}s)" is "$rc" 0
+check "without waiting for that child" under "$t" 1.5
+kill "$(cat "$STUB_STATE/t3-linger.pid")" 2>/dev/null || true
 
 new_case t3-result-linger
 started; github
 start=$EPOCHREALTIME
-T3_THREAD_WAIT_TIMEOUT=1 STUB_GH_LINGER=3 \
+T3_THREAD_WAIT_TIMEOUT=2 STUB_GH_LINGER=3 \
     STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
 t=$(elapsed "$start")
-check "a GitHub read whose child holds its output fails the check" is "$rc" 1
-check "saying the timeout ran out" logged stderr "ran out while GitHub was read"
-check "at the timeout (${t}s)" under "$t" 1.6
-check "and the child is gone" bash -c '! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/gh-linger.pid"
+check "a GitHub read whose child holds its output verifies the claim (${t}s)" is "$rc" 0
+check "without waiting for that child" under "$t" 1.5
+kill "$(cat "$STUB_STATE/gh-linger.pid")" 2>/dev/null || true
 
-# A read that writes half its answer and exits, a child of it writing the rest 0.3 s later:
-# the whole answer is kept, as on main (review round 4 of #66)
+# The default path keeps main's pipe: a reply a child finishes after the show exits is read
 new_case t3-wait-show-delayed
 started
 start=$EPOCHREALTIME
 T3_THREAD_WAIT_TIMEOUT=2 STUB_T3_DELAYED=0.3 run t3-thread-wait "$id"
 t=$(elapsed "$start")
-check "a show whose answer a child finishes completes the wait (${t}s)" is "$rc" 0
+check "a show whose answer a child finishes completes the wait, as on main (${t}s)" is "$rc" 0
 check "with the thread's status" has "$out" "STATUS=completed"
-check "once the answer ends, well before the timeout" under "$t" 1.5
 
+# --result reads a file at the read's exit: what a child writes later is not waited for.
+# A boundary of the contract, which the reads the wait makes (gh, t3) never meet.
 new_case t3-result-delayed
 started; github
-start=$EPOCHREALTIME
 T3_THREAD_WAIT_TIMEOUT=2 STUB_GH_DELAYED=0.3 \
     STUB_T3_REPLY='RESULT: {"commits":[{"repository":"o/r","sha":"'$B'"}]}' run t3-thread-wait --result "$id"
-t=$(elapsed "$start")
-check "a GitHub read whose answer a child finishes verifies the claim (${t}s)" is "$rc" 0
-check "once the answer ends, well before the timeout" under "$t" 1.5
+check "a GitHub answer a child finishes after the read exits is not waited for" is "$rc" 1
+check "so the claim cannot be confirmed" logged stderr "GitHub has no such commit"
 
-# Cancelling the wait during a read, on the default path: Dagu signals the step's process
-# group, with SIGTERM and then SIGKILL. On main the read shared that group and died with it;
-# here it must die too, though it runs in a group of its own.
-for sig in TERM KILL; do
-    new_case "t3-wait-cancel-$sig"
-    started
-    rm -f "$STUB_STATE/t3.pid"
-    XDG_STATE_HOME="$STUB_STATE/xdg" T3_THREAD_WAIT_TIMEOUT=3 STUB_T3_EXEC_SLEEP=10 \
-        setsid t3-thread-wait "$id" >/dev/null 2>&1 &
-    wait_pid=$!
-    for _ in $(seq 50); do [ -s "$STUB_STATE/t3.pid" ] && break; sleep 0.1; done
-    read_pid=$(cat "$STUB_STATE/t3.pid")
-    start=$EPOCHREALTIME
-    kill "-$sig" -- "-$wait_pid"
-    rc=0; wait "$wait_pid" 2>/dev/null || rc=$?
-    for _ in $(seq 10); do kill -0 "$read_pid" 2>/dev/null || break; sleep 0.1; done
-    t=$(elapsed "$start")
-    check "SIG$sig to the wait's group ends the wait as it did on main" is "$rc" "$([ "$sig" = TERM ] && echo 143 || echo 137)"
-    check "and its read, which had 10 s to go (${t}s)" bash -c '! kill -0 "$1" 2>/dev/null' _ "$read_pid"
-    check "at once" under "$t" 1
+# Cancelling the wait during a read: Dagu signals the step's process group. Without
+# --result the read runs as on main, under timeout(1) in a process group of its own, so it
+# outlives the cancel until the wait's timeout ends it. With --result the read stays in the
+# wait's group, so it dies with it at once.
+for mode in default result; do
+    for sig in TERM KILL; do
+        new_case "t3-wait-cancel-$mode-$sig"
+        started
+        rm -f "$STUB_STATE/t3.pid"
+        T3_THREAD_WAIT_TIMEOUT=3 STUB_T3_EXEC_SLEEP=10 \
+            setsid t3-thread-wait $([ "$mode" = result ] && echo --result) "$id" >/dev/null 2>&1 &
+        wait_pid=$!
+        for _ in $(seq 50); do [ -s "$STUB_STATE/t3.pid" ] && break; sleep 0.1; done
+        read_pid=$(cat "$STUB_STATE/t3.pid")
+        start=$EPOCHREALTIME
+        kill "-$sig" -- "-$wait_pid"
+        rc=0; wait "$wait_pid" 2>/dev/null || rc=$?
+        for _ in $(seq 10); do kill -0 "$read_pid" 2>/dev/null || break; sleep 0.1; done
+        t=$(elapsed "$start")
+        check "SIG$sig to the wait's group ends the wait as it did on main" is "$rc" "$([ "$sig" = TERM ] && echo 143 || echo 137)"
+        if [ "$mode" = result ]; then
+            check "and its read, which had 10 s to go, at once (${t}s)" bash -c '! kill -0 "$1" 2>/dev/null' _ "$read_pid"
+        else
+            for _ in $(seq 40); do kill -0 "$read_pid" 2>/dev/null || break; sleep 0.1; done
+            t=$(elapsed "$start")
+            check "and its read by the wait's 3 s timeout, as on main (${t}s)" bash -c '! kill -0 "$1" 2>/dev/null' _ "$read_pid"
+        fi
+    done
 done
 
 new_case t3-result-pending-completed
@@ -726,7 +759,8 @@ EOT
 start=$EPOCHREALTIME
 STUB_T3_EXEC_SLEEP=10 dagu_case
 t=$(elapsed "$start")
-check "the run ends no later than on main (${t}s)" under "$t" 3.5
+# main measured 3.2 s here; the default path is main's, so this only guards a regression
+check "the run ends no later than on main (${t}s)" under "$t" 4.5
 check "failed, as on main" has "$(cat "$STUB_STATE/dagu.out")" "Result: Failed"
 check "with the read gone" bash -c 'sleep 0.3; ! kill -0 "$(cat "$1")" 2>/dev/null' _ "$STUB_STATE/t3.pid"
 

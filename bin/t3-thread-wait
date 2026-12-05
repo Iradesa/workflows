@@ -35,6 +35,16 @@
 #     A list that is present must be a list of objects; an absent one is empty.
 #   - the timeout running out while the claims are checked: each GitHub read gets only
 #     what is left of it.
+# With --result each read (the polls of `t3 thread show`, and `gh api`) writes to a file in
+# a scratch folder, not to a pipe, and the wait waits on the read's exit only, under
+# timeout(1) in the foreground: SIGTERM when the time is up, SIGKILL 0.25 s later. So a read
+# that ignores SIGTERM, or a child of it that keeps its output open, cannot hold the wait: it
+# ends within TIMEOUT_SEC + 0.25 s. A read's output is what it wrote by its exit; output a
+# child of it writes later is not waited for. The read stays in the wait's process group,
+# so in a Dagu step, Dagu's SIGKILL of the step's process group ends it, and any child it
+# leaves running unless that child moved to a session or group of its own; the wait does
+# not end such a child itself, and outside Dagu nothing does.
+# Without --result the wait runs exactly as it did before --result existed.
 # Any other field, and any other `status`, is the caller's. The result is the
 # `RESULT:` line, not `t3 thread start --output-schema`'s output: `t3 thread show` does
 # not return that. It is saved, as one line of JSON, to a file of its own beside the
@@ -54,31 +64,50 @@ usec() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000000 }'; }
 sec() { awk -v u="$1" 'BEGIN { printf "%.6f", u / 1000000 }'; }
 deadline=$(( $(now) + $(usec "$timeout") )) step=$(usec "$interval") misses=0 status=unknown
 late() { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }  # the last status seen
-# bounded SECONDS CMD...: every read the wait makes goes through bin/bounded-run (its
-# docstring is the contract). The read keeps the wait's process group, so a cancelled step
-# ends it as before. Its output is on pipes only bounded-run holds, and at the deadline the
-# read and its descendants are killed. So neither a read that ignores SIGTERM nor a child
-# of it that holds the output keeps the wait past its deadline.
-here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-bounded() { "$here/bounded-run" "$@"; }
+if $result; then
+    # read_to_file FILE SECONDS CMD...: one read for --result. CMD writes to FILE (its stderr
+    # to FILE.err), and the wait waits on CMD's exit only: SIGTERM after SECONDS, SIGKILL
+    # 0.25 s later. 124 when the time ran out.
+    base=${DAG_RUN_WORK_DIR:-}
+    [ -n "$base" ] && [ -d "$base" ] && [ -w "$base" ] || base=${TMPDIR:-/tmp}
+    work=$(mktemp -d "$base/t3-thread-wait.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    read_to_file() {
+        local file=$1 s=$2 rc=0
+        shift 2
+        # --foreground: CMD stays in the wait's process group, which a cancelled step's kill reaches
+        timeout --foreground -k 0.25 "$s" "$@" >"$file" 2>"$file.err" || rc=$?
+        [ "$rc" -ne 137 ] || rc=124  # ignored SIGTERM, and was killed
+        return "$rc"
+    }
+fi
 
 while :; do
     left=$((deadline - $(now)))
     [ "$left" -gt 0 ] || late
     # A show that outlasts the deadline counts as a failed one
-    if shown=$(bounded "$(sec "$left")" t3 thread show "$id" --messages 1 --json) \
-        && seen=$(jq -er '.thread.status' <<<"$shown"); then
+    if $result; then
+        read=true
+        read_to_file "$work/show" "$(sec "$left")" t3 thread show "$id" --messages 1 --json || read=false
+        shown=$(<"$work/show")
+        cat "$work/show.err" >&2
+    else
+        # As before --result: the same command substitution over timeout(1)
+        read=true
+        shown=$(timeout "$(sec "$left")" t3 thread show "$id" --messages 1 --json) || read=false
+    fi
+    if $read && seen=$(jq -er '.thread.status' <<<"$shown"); then
         misses=0 status=$seen
-        case $status in
-            failed|interrupted|cancelled|rolled_back)
-                echo "thread $id ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
-        esac
         if $result; then  # before completion is accepted: a request can outlast the run
             pending=$(jq -r '.thread.pendingRequestCount // 0' <<<"$shown")
             [[ "$pending" =~ ^[0-9]+$ ]] && [ "$pending" -eq 0 ] \
                 || { echo "thread $id waits on a person: $pending pending request(s)" >&2; exit 1; }
         fi
-        [ "$status" = completed ] && [ "$(now)" -lt "$deadline" ] && break
+        case $status in
+            completed) [ "$(now)" -lt "$deadline" ] && break ;;
+            failed|interrupted|cancelled|rolled_back)
+                echo "thread $id ended $status: $(jq -r '.error // ""' <<<"$shown")" >&2; exit 1 ;;
+        esac
     else
         misses=$((misses + 1))
         [ "$misses" -lt 3 ] || { echo "thread $id: t3 thread show failed $misses times in a row" >&2; exit 1; }
@@ -118,12 +147,14 @@ fi
 jq -e '[("commits", "pull_requests") as $k | if has($k) then .[$k] | type == "array" and all(type == "object") else true end] | all' \
     "$result_file" >/dev/null || bad "its commits and pull_requests, when present, must be lists of objects"
 
-# gh_api REPO PATH JQ: one GitHub read, given only what is left of the timeout; 124 when
-# none is left or it ran out
+# gh_api REPO PATH JQ: one GitHub read, given only what is left of the timeout; its output
+# and errors, and 124 when none is left or it ran out
 gh_api() {
-    local left=$((deadline - $(now)))
+    local left=$((deadline - $(now))) rc=0
     [ "$left" -gt 0 ] || return 124
-    GH_REPO=$1 bounded "$(sec "$left")" gh api "$2" --jq "$3" </dev/null 2>&1
+    GH_REPO=$1 read_to_file "$work/gh" "$(sec "$left")" gh api "$2" --jq "$3" </dev/null || rc=$?
+    cat "$work/gh" "$work/gh.err"
+    return "$rc"
 }
 failed_read() { # failed_read STATUS CLAIM WHAT OUTPUT
     [ "$1" -ne 124 ] || bad "it claims $2, and the timeout (${timeout}s) ran out while GitHub was read"
