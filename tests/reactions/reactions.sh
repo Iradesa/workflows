@@ -3,7 +3,8 @@
 # stubbed on PATH (tests/reactions/stubs), bin/t3-thread-start's per-title lock, its
 # operator registration and output schema, and bin/t3-thread-wait with and without
 # --result, with t3 and gh stubbed, and bin/artifact-wait with curl, npm and gh
-# stubbed. The operator cases run the workspace's git shim and git-operator against a
+# stubbed, and bin/bounded-run, which each read of t3-thread-wait goes through. The
+# operator cases run the workspace's git shim and git-operator against a
 # scratch HOME. Also runs the t3-thread sub-DAGs in a scratch Dagu and dry-runs the
 # release-watch sub-DAGs. notify-send and t3-thread-start are also tested under
 # tests/dagu-failure-triage.
@@ -428,6 +429,27 @@ check "and says so" logged stderr "waits on a person: 1 pending request(s)"
 rm "$STUB_STATE/shows.$id"
 T3_THREAD_WAIT_TIMEOUT=1 STUB_T3_STATUS=running STUB_T3_PENDING=1 run t3-thread-wait "$id"
 check "without --result it waits for the timeout, as before" logged stderr "still running after 1s"
+
+# --- bin/bounded-run, which every read of the wait goes through ----------------------
+
+new_case bounded-run
+run bounded-run 5 bash -c 'echo out; echo err >&2; exit 3'
+check "passes the command's status on" is "$rc" 3
+check "its stdout" is "$out" out
+check "and its stderr" logged stderr err
+run bounded-run 5 bash -c 'kill -TERM $$'
+check "and a signal that ended it as 128 + N" is "$rc" 143
+run bounded-run 0.3 bash -c 'echo partial; exec sleep 5'
+check "a command that runs out of time gives 124" is "$rc" 124
+check "with what it wrote so far" is "$out" partial
+run bounded-run 5 /nonexistent/command
+check "a command that cannot start gives 127" is "$rc" 127
+run bounded-run 2 bash -c 'exec >&- 2>&-; sleep 0.3; exit 4'
+check "a command that closes its output is still waited for" is "$rc" 4
+run bounded-run 0.3 bash -c 'exec >&- 2>&-; sleep 5'
+check "until the time runs out" is "$rc" 124
+elapsed() { awk -v a="$1" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.2f", b - a }'; }
+under() { awk -v t="$1" -v max="$2" 'BEGIN { exit !(t < max) }'; }
 
 # A read that ignores SIGTERM, with a child (its sleep) holding the output open: the whole
 # group is killed at the deadline, in the poll and in the claim checks alike
