@@ -54,11 +54,11 @@ usec() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000000 }'; }
 sec() { awk -v u="$1" 'BEGIN { printf "%.6f", u / 1000000 }'; }
 deadline=$(( $(now) + $(usec "$timeout") )) step=$(usec "$interval") misses=0 status=unknown
 late() { echo "thread $id still $status after ${timeout}s" >&2; exit 1; }  # the last status seen
-# bounded SECONDS CMD...: every read the wait makes goes through bin/bounded-run, which
-# owns the read: its own process group, its output on pipes only it holds, killed and
-# reaped at the deadline or when the wait is cancelled. So neither a read that ignores
-# SIGTERM, nor a child of it that keeps the output open, nor a cancel, leaves the wait
-# running past its deadline or a read running after it.
+# bounded SECONDS CMD...: every read the wait makes goes through bin/bounded-run (its
+# docstring is the contract). The read keeps the wait's process group, so a cancelled step
+# ends it as before. Its output is on pipes only bounded-run holds, and at the deadline the
+# read and its descendants are killed. So neither a read that ignores SIGTERM nor a child
+# of it that holds the output keeps the wait past its deadline.
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 bounded() { "$here/bounded-run" "$@"; }
 
