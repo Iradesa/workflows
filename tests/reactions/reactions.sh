@@ -273,7 +273,7 @@ make_repo
 run as_dagu t3-thread-start --project /p --title "op" --operator tester --message "Push it."
 check "exits 0" is "$rc" 0
 check "registers the operator for the new thread" is "$(registered thread-0)" tester
-check "as soon as it starts" is "$(cat "$STUB_STATE/events.log")" $'start thread-0\nregister thread-0 set tester'
+check "as soon as it starts" is "$(cat "$STUB_STATE/events.log")" $'start thread-0\nregister thread-0 show\nregister thread-0 set tester'
 check "and tells the agent to wait for it" has "$(cat "$STUB_STATE/start.message")" \
     "this workflow registers tester as this thread's operator"
 check "before its first git command" has "$(cat "$STUB_STATE/start.message")" 'Before your first git command, run `git operator`'
@@ -313,7 +313,7 @@ as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/nul
 run as_dagu t3-thread-start --project /p --title "same" --operator tester --send-message-if-exists --message "Again."
 check "a reused thread passes" is "$rc" 0
 check "registered before the message is sent to it" is "$(cat "$STUB_STATE/events.log")" \
-    $'start thread-0\nregister thread-0 set tester\nsend thread-0'
+    $'start thread-0\nregister thread-0 show\nregister thread-0 set tester\nsend thread-0'
 check "with the operator" is "$(registered thread-0)" tester
 
 new_case t3-start-operator-taken
@@ -325,6 +325,42 @@ check "a thread registered to someone else fails" is "$rc" 1
 check "and says so" logged stderr "registered to 'other'"
 check "with no message sent" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
 check "and its registration kept" is "$(registered thread-0)" other
+
+# Reuse never hands a workflow's operator on: a thread this helper registered for one is not
+# reused by a call that names another or none (review round 5). One registered by hand
+# is left alone, as on main.
+for how in title id; do
+    new_case "t3-start-reuse-unconfigured-by-$how"
+    as_dagu t3-thread-start --project /p --title "same" --operator tester --message "First." >/dev/null
+    reuse=(--title same); [ "$how" = id ] && reuse=(--title same --thread-id thread-0 --no-thread-id-fallback)
+    run as_dagu t3-thread-start --project /p "${reuse[@]}" --send-message-if-exists --message "Again."
+    check "reusing by $how a thread a workflow registered, with no operator named, fails" is "$rc" 1
+    check "and says why" logged stderr "was registered for tester by a workflow, and this call names no operator"
+    check "with nothing sent" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
+    check "and the registration as it was" is "$(registered thread-0)" tester
+done
+
+new_case t3-start-reuse-different
+as_dagu t3-thread-start --project /p --title "same" --operator tester --message "First." >/dev/null
+run as_dagu t3-thread-start --project /p --title same --operator other --send-message-if-exists --message "Again."
+check "naming a different operator fails" is "$rc" 1
+check "and says why" logged stderr "registered for tester by a workflow, and this call names other"
+check "with nothing sent" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
+check "and the registration as it was" is "$(registered thread-0)" tester
+
+new_case t3-start-reuse-same
+as_dagu t3-thread-start --project /p --title "same" --operator tester --message "First." >/dev/null
+run as_dagu t3-thread-start --project /p --title same --operator tester --send-message-if-exists --message "Again."
+check "naming the same operator reuses the thread" is "$rc" 0
+check "and sends to it" logged events.log "send thread-0"
+
+new_case t3-start-reuse-manual
+as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/null
+as_thread thread-0 "$real_git_operator" set other >/dev/null
+run as_dagu t3-thread-start --project /p --title same --send-message-if-exists --message "Again."
+check "a thread registered by hand is reused with no operator named, as on main" is "$rc" 0
+check "and sent to" logged events.log "send thread-0"
+check "with its registration left alone" is "$(registered thread-0)" other
 
 new_case t3-start-schema
 printf '{"type": "object", "required": ["status"],\n "properties": {"status": {"type": "string"}}}\n' >"$STUB_STATE/schema.json"

@@ -11,7 +11,9 @@ Supports:
   threads start with no Git operator registration,
 - registering the operator a workflow names (`--operator`) for the thread, as the
   workflow and never the agent; without it the thread has no operator and the git shim
-  refuses its commits and pushes,
+  refuses its commits and pushes. Each registration it makes is recorded, and a thread it
+  registered is never reused by a call naming another operator or none: that call fails
+  before sending anything. A thread registered by hand is reused as before,
 - an output schema (`--output-schema`), passed to `t3 thread start`, with the agent
   asked for the same object as its last line (`RESULT: <json>`), which
   `t3-thread-wait --result` reads: `t3 thread show` does not return the schema output.
@@ -254,19 +256,49 @@ def git_operator_tool() -> str:
     )
 
 
-def register_operator(thread_id: str, handle: str, *, timeout: float) -> None:
-    """Register `handle` for the thread, as the workflow: the agent never registers one.
+def state_dir() -> str:
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "t3-thread-start")
 
-    Calls git-operator directly, with no operator selector and no Git config from the
-    caller (such as Dagu's automation identity): through the git shim, a registration
-    made with OPERATOR or GIT_OPERATOR set to automation is refused once a thread id is
-    set. git-operator refuses a thread already registered to someone else."""
+
+def operator_record(thread_id: str) -> str:
+    """Where this helper records the operator it registered for a thread. A registration
+    made any other way, such as by hand, has no record."""
+    digest = hashlib.sha256(thread_id.encode()).hexdigest()
+    return os.path.join(state_dir(), "operators", digest)
+
+
+def recorded_operator(thread_id: str) -> str | None:
+    try:
+        with open(operator_record(thread_id), encoding="utf-8") as f:
+            recorded_thread, handle = f.read().rstrip("\n").split("\t", 1)
+    except (OSError, ValueError):
+        return None
+    return handle if recorded_thread == thread_id else None
+
+
+def git_operator_env(thread_id: str) -> dict[str, str]:
+    """No operator selector and no Git config from the caller, such as Dagu's automation
+    identity: through the git shim, a registration made with OPERATOR or GIT_OPERATOR set
+    to automation is refused once a thread id is set."""
     env = {
         k: v
         for k, v in os.environ.items()
         if k not in {"OPERATOR", "GIT_OPERATOR"} and not k.startswith("GIT_CONFIG")
     }
     env["T3CODE_THREAD_ID"] = thread_id
+    return env
+
+
+def register_operator(thread_id: str, handle: str, *, timeout: float) -> None:
+    """Register `handle` for the thread, as the workflow: the agent never registers one.
+    Calls git-operator directly, which refuses a thread already registered to someone
+    else. A registration this call makes is recorded, so that a later reuse of the thread
+    can tell it from one made by hand."""
+    env = git_operator_env(thread_id)
+    shown = subprocess.run([git_operator_tool(), "show"], text=True, capture_output=True,
+                           env=env, timeout=timeout, check=False)
+    already = shown.stdout.strip() if shown.returncode == 0 else ""
     proc = subprocess.run(
         [git_operator_tool(), "set", handle],
         text=True,
@@ -280,6 +312,13 @@ def register_operator(thread_id: str, handle: str, *, timeout: float) -> None:
             f"git operator set {handle} for thread {thread_id} failed: "
             f"{(proc.stderr or proc.stdout).strip() or proc.returncode}"
         )
+    if not already:  # registered here, by this helper
+        path = operator_record(thread_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{thread_id}\t{handle}\n")
+        os.replace(tmp, path)
 
 
 def load_schema(path: str) -> tuple[str, str]:
@@ -377,8 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def title_lock(title: str):
-    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-    lock_dir = os.path.join(state, "t3-thread-start")
+    lock_dir = state_dir()
     os.makedirs(lock_dir, exist_ok=True)
     digest = hashlib.sha256(title.encode()).hexdigest()[:16]
     f = open(os.path.join(lock_dir, f"{digest}.lock"), "w")
@@ -433,6 +471,17 @@ def main(argv: list[str]) -> int:
     held = title_lock(args.title)  # released when the process exits
 
     def handle_reused(existing_thread: dict[str, Any], reused_by: str) -> int:
+        # A workflow's operator is its own authorization: a thread this helper registered
+        # for one is not handed, with that operator, to a call that names another or none
+        recorded = recorded_operator(existing_thread["threadId"])
+        if recorded and recorded != args.operator:
+            print(
+                f"t3-thread-start: thread {existing_thread['threadId']} was registered for "
+                f"{recorded} by a workflow, and this call names "
+                f"{args.operator or 'no operator'}; nothing was sent to it",
+                file=sys.stderr,
+            )
+            return 1
         # Registered before any message goes to it, so there is no race to wait out
         register(existing_thread["threadId"])
         if args.retry_failed_turn and existing_thread.get("status", "").lower() in {"failed", "error"}:
