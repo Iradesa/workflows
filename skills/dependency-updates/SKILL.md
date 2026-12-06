@@ -47,6 +47,9 @@ Run `/workflows/main/bin/dependency-updates merge <pull request URL> <approved h
 - **3, the head or the base moved:** do nothing more now. Renovate rebases the branch when its base moves, its checks run again, and the workflow messages you with the new head.
 - **4, refused, or 1, failed:** [escalate](#escalate), with what it printed. A retargeted or rewound base is refused: review the pull request again from the start, at its base as it is now.
 
+> [!NOTE]
+> If the merge fails because CI hasn't completed, do not escalate. Set a wait for the CI to complete and then try again.
+
 ## A new head
 
 When the workflow messages you that the pull request has a new head, review it again from the start, at the new head. The reviews and rounds so far stay on the pull request; a rebase by Renovate usually changes nothing in the assessment.
@@ -62,6 +65,8 @@ Fix the dependency update <pull request URL>: read and follow /workflows/main/sk
 ```
 
 The fixer reports one of: merged, escalated, or failed with the reason. Merged or escalated: [finish](#finish) once the escalation is answered. Failed: [escalate](#escalate).
+
+Set a scheduled wake to periodically check on the fixer to ensure you do not miss if the PR has been merged.
 
 ## Escalate
 
