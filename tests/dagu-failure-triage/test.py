@@ -1064,6 +1064,156 @@ class DaguFailureTriageTest(unittest.TestCase):
         st = json.loads((self.triage_state / "state.json").read_text())
         self.assertEqual(st["incidents"]["toolchain::race-dag"]["repeat_count"], 5)
 
+    def test_template_injection_is_not_evaluated_in_prompts_or_updates(self) -> None:
+        sched_log = self.dagu_logs / "jinja" / "run.log"
+        step_out = self.dagu_logs / "jinja" / "step.out"
+        step_err = self.dagu_logs / "jinja" / "step.err"
+        self.create_attempt_status(
+            root_dag="jinja-dag",
+            root_run_id="root-1",
+            attempt_id="att-1",
+            sched_log=sched_log,
+            step_out=step_out,
+            step_err=step_err,
+            step_name="fetch {{ 6*7 }}",
+        )
+        p1 = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.partially_succeeded",
+                "STATUS": "partially_succeeded",
+                "DAG_NAME": "jinja-dag",
+                "DAG_RUN_ID": "root-1",
+                "ATTEMPT_ID": "att-1",
+                "FAILED_STEPS": "boom {{ 7*7 }}",
+                "PARTIALLY_SUCCEEDED_STEPS": "{% if true %}INJECTED{% endif %}",
+                "RUN_PATH": "/dag-runs/jinja-dag/root-1",
+            },
+            now=70_000.0,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        initial = self.read_t3_db()["threads"][0]["initialMessage"]
+        self.assertIn("`boom {{ 7*7 }}`", initial)
+        self.assertIn("`{% if true %}INJECTED{% endif %}`", initial)
+        self.assertIn("step `fetch {{ 6*7 }}`", initial)
+        self.assertNotIn("`boom 49`", initial)
+        self.assertNotIn("step `fetch 42`", initial)
+        self.assertNotIn("\n\n\n", initial)
+
+        p2 = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.failed",
+                "STATUS": "failed",
+                "DAG_NAME": "child-jinja",
+                "DAG_RUN_ID": "sub-1",
+                "ATTEMPT_ID": "att-c1",
+                "FAILED_STEPS": "child {{ 8*8 }}",
+                "RUN_PATH": "/dag-runs/jinja-dag/root-1?dagRunId=root-1&dagRunName=jinja-dag&subDAGRunId=sub-1",
+            },
+            now=70_010.0,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+
+        p3 = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.failed",
+                "STATUS": "failed",
+                "DAG_NAME": "jinja-dag",
+                "DAG_RUN_ID": "root-2",
+                "ATTEMPT_ID": "att-2",
+                "FAILED_STEPS": "digest {{ 9*9 }}",
+                "RUN_PATH": "/dag-runs/jinja-dag/root-2",
+            },
+            now=70_000.0 + 21600.0,
+        )
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        msgs = self.read_t3_db()["messages"]
+        self.assertEqual(len(msgs), 2)
+        self.assertIn("`child {{ 8*8 }}`", msgs[0]["message"])
+        self.assertNotIn("`child 64`", msgs[0]["message"])
+        self.assertIn("`digest {{ 9*9 }}`", msgs[1]["message"])
+        self.assertNotIn("`digest 81`", msgs[1]["message"])
+
+    def test_multiple_step_logs_render_on_separate_lines(self) -> None:
+        sched_log = self.dagu_logs / "multi" / "sched.log"
+        s1_out = self.dagu_logs / "multi" / "s1.out"
+        s2_err = self.dagu_logs / "multi" / "s2.err"
+        s3_out = self.dagu_logs / "multi" / "s3.out"
+        s3_err = self.dagu_logs / "multi" / "s3.err"
+        for f in (sched_log, s1_out, s2_err, s3_out, s3_err):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("log\n")
+
+        nodes = [
+            {"step": {"name": "s1"}, "status": 2, "stdout": str(s1_out), "stderr": ""},
+            {"step": {"name": "s2"}, "status": 2, "stdout": "", "stderr": str(s2_err)},
+            {"step": {"name": "s3"}, "status": 2, "stdout": str(s3_out), "stderr": str(s3_err)},
+        ]
+        run_dir = self.dagu_data / "dag-runs" / "multi-dag" / "dag-runs" / "2026" / "11" / "28" / "dag-run_20261128_000000Z_root-m1"
+        att_dir = run_dir / "attempt_20261128_000000_000Z_att-1"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        (att_dir / "status.jsonl").write_text(
+            json.dumps({"name": "multi-dag", "dagRunId": "root-m1", "attemptId": "att-1", "status": 2, "log": str(sched_log), "nodes": nodes}) + "\n"
+        )
+        child_att_dir = run_dir / "children" / "child_sub-m1" / "attempt_20261128_000000_000Z_att-c1"
+        child_att_dir.mkdir(parents=True, exist_ok=True)
+        (child_att_dir / "status.jsonl").write_text(
+            json.dumps({"name": "multi-child", "dagRunId": "sub-m1", "attemptId": "att-c1", "status": 2, "log": str(sched_log), "nodes": nodes}) + "\n"
+        )
+
+        p1 = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.failed",
+                "STATUS": "failed",
+                "DAG_NAME": "multi-dag",
+                "DAG_RUN_ID": "root-m1",
+                "ATTEMPT_ID": "att-1",
+                "RUN_PATH": "/dag-runs/multi-dag/root-m1",
+            },
+            now=80_000.0,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        p2 = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.failed",
+                "STATUS": "failed",
+                "DAG_NAME": "multi-child",
+                "DAG_RUN_ID": "sub-m1",
+                "ATTEMPT_ID": "att-c1",
+                "RUN_PATH": "/dag-runs/multi-dag/root-m1?dagRunId=root-m1&dagRunName=multi-dag&subDAGRunId=sub-m1",
+            },
+            now=80_005.0,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+
+        db = self.read_t3_db()
+        initial = db["threads"][0]["initialMessage"]
+        expected_initial_block = "\n".join(
+            [
+                f"- Scheduler log: `{sched_log.resolve()}`",
+                f"- step `s1`, stdout `{s1_out.resolve()}`",
+                f"- step `s2`, stderr `{s2_err.resolve()}`",
+                f"- step `s3`, stdout `{s3_out.resolve()}`, stderr `{s3_err.resolve()}`",
+                "",
+                "## Inspection and manual retry commands",
+            ]
+        )
+        self.assertIn(expected_initial_block, initial)
+        self.assertNotIn("\n\n\n", initial)
+
+        child_msg = db["messages"][0]["message"]
+        expected_child_block = "\n".join(
+            [
+                f"- Child scheduler log: `{sched_log.resolve()}`",
+                f"- Child log: step `s1`, stdout `{s1_out.resolve()}`",
+                f"- Child log: step `s2`, stderr `{s2_err.resolve()}`",
+                f"- Child log: step `s3`, stdout `{s3_out.resolve()}`, stderr `{s3_err.resolve()}`",
+                "",
+                "Child inspection and manual retry commands:",
+            ]
+        )
+        self.assertIn(expected_child_block, child_msg)
+        self.assertNotIn("\n\n\n", child_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

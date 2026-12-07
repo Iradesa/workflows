@@ -164,7 +164,7 @@ The claims are read with the workspace's `gh`, as its GitHub App. A check on wha
 
 ## Dagu failure triage
 
-`bin/dagu-failure-triage` handles `dag.run.failed` and `dag.run.partially_succeeded` events delivered by Dagu's built-in notification command channel (`dagu-failure-triage handle --config /etc/dagu/triage.json`), and drains queued incidents after T3 outages or rate-limit deferrals via `sub-dags/dagu-triage-recover.yml` (`dagu-failure-triage recover`).
+`bin/dagu-failure-triage` handles `dag.run.failed` and `dag.run.partially_succeeded` events delivered by Dagu's built-in notification command channel (`dagu-failure-triage handle --config /etc/dagu/triage.json`), and drains queued incidents after T3 outages or rate-limit deferrals via `sub-dags/dagu-triage-recover.yml` (`dagu-failure-triage recover`). It runs under `/usr/bin/python3 -I` to use Debian's `python3-jinja2` and renders its thread launch prompt and follow-up messages from templates under `prompts/dagu-failure-triage/` (including the static `release-lookup-instructions.md` for `standard-release-watch`).
 
 - Deduplicates events under an exclusive file lock (`triage.lock`) with atomic state writes, coalesces parent/child failures for the same root run, resolves durable log paths from persisted Dagu status (never `EXECUTION_LOG`) inside configured log roots, and never includes raw output, params, or secrets in prompts or alerts.
 - Enforces storm control: one open thread per DAG, at most one repeat digest every 6 hours, a 6-hour reopen cooldown after thread settlement/archival, and at most 5 new triage threads per workspace per hour.

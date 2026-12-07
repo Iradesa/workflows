@@ -1,0 +1,11 @@
+[automation update, not from a human operator]
+These release-watch child failures had unreadable poll logs when received. Inspect each run for new release lookup failures; the list is not evidence that every failure was a release lookup.
+Additional failures recorded since opening: {{ repeat_count }}
+{% for cmd in status_cmds %}
+- {{ cmd }}
+{% endfor %}
+{% if overflow %}
+- Additional failures omitted: {{ overflow }}; inspect Dagu history.
+{% endif %}
+
+{% include "release-lookup-instructions.md" %}

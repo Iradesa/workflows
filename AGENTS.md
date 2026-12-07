@@ -12,6 +12,7 @@ To suggest/request changes, create a worktree branch from `origin/main` and subm
 ├── bin/              # Re-usable scripts called by dags, on the Dagu PATH
 │   └── workspace-standard # Install standard workflows and inspect their status
 ├── docs/             # Design documents: technical designs, decisions, spikes
+├── prompts/          # Prompt templates rendered by workflow scripts
 ├── standard/         # Complete Dagu workflows for every workspace
 ├── sub-dags/         # Re-usable sub-dags
 ├── skills/           # Skills related to re-usable sub-dags/patterns here.
@@ -23,4 +24,6 @@ To suggest/request changes, create a worktree branch from `origin/main` and subm
 ├── template/         # Toha template to initilialize new workspace branches
 └── tests/            # Tests here. Namespace them with the sub-dag e.g. `<sub-dag-file-name>/<test>.py|sh`
 ```
+
+`bin/dagu-failure-triage` renders Jinja2 templates from `prompts/dagu-failure-triage/` under `/usr/bin/python3 -I` (Debian's `python3-jinja2`); see [README.md](README.md#dagu-failure-triage).
 </main-workflows-context>
