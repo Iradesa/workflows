@@ -1,0 +1,54 @@
+{
+  "$schema": "https://wyrd.foo/toha/schemas/applied-record/1",
+  "applications": [
+    {
+      "answers": {
+        "workspace": "personal"
+      },
+      "commit": null,
+      "context": {},
+      "generated": "2026-12-07T16:34:10.561260794-08:00[America/Los_Angeles]",
+      "parts": [],
+      "paths": {
+        "AGENTS.md": {
+          "blob": "df5739a27e287d7d48dbff4989dad5d5cb64c2f3",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "bin/AGENTS.md": {
+          "blob": "22eea25f2fb5dc9fbdf6f0082e252b11853a0be0",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "checkouts.yml": {
+          "blob": "dde3e07128da52ac4dfcbb8e09779cf48cacdca4",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "dags/AGENTS.md": {
+          "blob": "a80987b229a8b5625d85bb6a4e7251dffaf205d8",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "tests/AGENTS.md": {
+          "blob": "5dc64c25184ffca1a44a7e048ab12fb6a0b1eaae",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "wiki/AGENTS.md": {
+          "blob": "32ba317d302bebb3b3827fbe045b8d57e562d72d",
+          "mode": "100644",
+          "origin": "toha"
+        },
+        "wiki/memory-push.md": {
+          "blob": "a69a9768db6452a235e8e6fb1c9b0ffa898fbd96",
+          "mode": "100644",
+          "origin": "toha"
+        }
+      },
+      "source": "/workflows/main",
+      "target": ".",
+      "template": "/workflows/main"
+    }
+  ]
+}
