@@ -64,9 +64,20 @@ Check that `git operator` shows an operator: the workflow registers one for your
 Fix the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. The review with the findings is <review URL>. Copy the git operator from thread <your thread id>.
 ```
 
-The fixer reports one of: merged, escalated, or failed with the reason. Merged or escalated: [finish](#finish) once the escalation is answered. Failed: [escalate](#escalate).
+The fixer reports one of: merged, escalated, or failed with the reason. A report can arrive before the delegated run finishes cleanup:
 
-Set a scheduled wake to periodically check on the fixer to ensure you do not miss if the PR has been merged.
+- **A report arrives:** on failed, [escalate](#escalate); otherwise treat it as progress. End the turn without finishing, and follow the delegate's `next` instruction for its completion.
+- **The run completes:** on merged or escalated, [finish](#finish) once any escalation is answered. On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
+
+If a completion notification arrives after an earlier finish, process it and finish again only when no escalation is awaiting an answer. The notification starts a new turn, so the earlier settlement does not settle that turn.
+
+Set a one-time scheduled wake for 20 minutes after starting the fixer, bound to this thread. Record it in the ledger with `--instructions` naming its scheduled task ID and the `delete_scheduled_task` tool; the ledger runs shell cleanup commands, but this deletion needs a tool call. The wake names the pull request, delegated task ID and fixer thread ID and asks this thread to check them; after creation, update its prompt to include its own scheduled task ID. When the wake fires, delete the scheduled task and release its ledger entry before taking the applicable action:
+
+- When the pull request has merged, cancel a fixer that is still running with `task_cancel`. Once it has terminated, list its ledger with `ledger list --db <fixer thread id>` and clean or hand off its resources as the `ledger` skill says. [Finish](#finish) once any escalation is answered.
+- When the fixer is still running and the pull request is open, set and record another one-time wake for 20 minutes and end the turn. Leave any unanswered escalation open.
+- When the fixer has ended without reporting an outcome, [escalate](#escalate) if no escalation is already awaiting an answer. Otherwise process its outcome as above.
+
+On fixer completion, delete the pending wake and release its ledger entry. On a failed report or escalation while the fixer is still running, keep the wake to check for a stuck fixer, but do not escalate again while an answer is outstanding. This backstop handles a fixer that never sends a completion; it does not replace completion notifications.
 
 ## Escalate
 
