@@ -9,6 +9,7 @@ Read this when a workspace should start reviewing a repository's Renovate pull r
 - **The operator is set up here.** The workflow registers the configured operator as each reviewer's git operator, so `git operator list` in this workspace must show them.
 - **The repository has a T3 project.** Each repository is mapped to the T3 project its reviewers open in, beside its checkout: usually the repository's own folder, such as `/workspace/<project>/<name>`. Add it as a T3 project when it is not one.
 - **The automation App can merge.** The merge workflow fast-forwards the base branch through GitHub's API, as the automation App. When the branch is protected, or a ruleset requires pull requests or reviews, the App must be allowed to bypass it, or every merge is refused (exit 4).
+- **The automation App can read Actions runs.** For a private repository that uses GitHub Actions, grant the App Actions read access so it can identify the current workflow runs.
 - **Renovate runs on it.** Only pull requests by `renovate[bot]` are reviewed.
 
 ## Turn it on

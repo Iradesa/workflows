@@ -39,8 +39,13 @@ if name == "gh":
         path = next(a for a in args[1:] if a.startswith("repos/"))
         if "/check-runs" in path:
             sha = path.split("/commits/")[1].split("/")[0]
+            if sha in fx.get("check_run_pages", {}):
+                out([{"check_runs": page} for page in fx["check_run_pages"][sha]])
             buckets = fx["checks"].get(sha) or []
             out([{"check_runs": [{"status": RUN[b][0], "conclusion": RUN[b][1]} for b in buckets]}])
+        if "/actions/runs?" in path:
+            sha = path.split("head_sha=")[1].split("&")[0]
+            out([{"workflow_runs": page} for page in fx["workflow_run_pages"][sha]])
         if path.split("?")[0].endswith("/status"):
             states = fx.get("statuses", [])  # each context's latest state
             agg = ("failure" if {"failure", "error"} & set(states) else

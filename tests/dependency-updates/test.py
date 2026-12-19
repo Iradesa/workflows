@@ -386,6 +386,53 @@ check("an approved, green update merges by fast-forward",
       code == 0 and out.startswith("merged") and patch and "force=false" in patch[0]["args"]
       and patch[0]["args"][3] == f"repos/{REPO}/git/refs/heads/main", out)
 
+
+def job(suite, conclusion, app="github-actions"):
+    return {"name": "build", "app": {"slug": app}, "check_suite": {"id": suite},
+            "status": "completed" if conclusion else "in_progress", "conclusion": conclusion}
+
+
+def workflow_run(suite, workflow, conclusion, event="pull_request"):
+    return {"id": suite, "check_suite_id": suite, "workflow_id": workflow, "event": event,
+            "head_branch": "renovate/example", "head_repository": {"id": 1},
+            "created_at": f"2026-01-01T00:00:{suite:02}Z", "run_started_at": None, "run_attempt": 1,
+            "status": "completed" if conclusion else "queued", "conclusion": conclusion}
+
+
+rerun_fx = copy.deepcopy(ok_fx)
+rerun_fx["check_run_pages"] = {A: [[job(2, "cancelled"), job(3, "success"), job(4, "success")],
+                                  [job(1, "cancelled"), job(5, "skipped", "other-app")]]}
+rerun_fx["workflow_run_pages"] = {A: [[workflow_run(1, 1, "cancelled"), workflow_run(4, 2, "success")],
+                                     [workflow_run(3, 1, "success"), workflow_run(2, 1, "cancelled")]]}
+code, out, calls = merge(rerun_fx)
+check("cancelled runs superseded by a passing run of the same workflow allow the merge",
+      code == 0 and out.startswith("merged") and any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+
+for label, change, reason in (
+    ("a failing replacement job", lambda f: f["check_run_pages"][A][0].__setitem__(1, job(3, "failure")),
+     "a check did not pass"),
+    ("a pending replacement job", lambda f: f["check_run_pages"][A][0].__setitem__(1, job(3, None)),
+     "a check is still running"),
+    ("a more recent queued workflow without jobs", lambda f: f["workflow_run_pages"][A][0].append(
+        workflow_run(6, 1, None)), "a check is still running"),
+    ("a pending retry of the earliest run", lambda f: f["workflow_run_pages"][A][0][0].update(
+        status="in_progress", conclusion=None, run_started_at="2026-01-01T00:00:06Z", run_attempt=2),
+     "a check is still running"),
+    ("a cancelled replacement job", lambda f: f["check_run_pages"][A][0].__setitem__(1, job(3, "cancelled")),
+     "a check did not pass"),
+    ("a failing job with the same name in another workflow", lambda f: f["check_run_pages"][A][0].__setitem__(
+        2, job(4, "failure")), "a check did not pass"),
+    ("a cancelled run of the same workflow triggered by push", lambda f: f["workflow_run_pages"][A][0].__setitem__(
+        0, workflow_run(1, 1, "cancelled", "push")), "a check did not pass"),
+    ("a failing job with the same name from a different app", lambda f: f["check_run_pages"][A][1].__setitem__(
+        1, job(5, "failure", "other-app")), "a check did not pass"),
+):
+    fx = copy.deepcopy(rerun_fx)
+    change(fx)
+    code, out, calls = merge(fx)
+    check(f"{label} refuses the merge", code == 4 and reason in out
+          and not any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+
 cases = [
     ("a failed check refuses", lambda f: f["checks"].__setitem__(A, ["fail"]), 4, "refused"),
     ("a pending check refuses", lambda f: f["checks"].__setitem__(A, ["pending"]), 4, "refused"),

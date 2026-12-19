@@ -145,13 +145,36 @@ def enqueue(dag, params, run_id=None):
 
 # -- Readiness ---------------------------------------------------------------------------
 
+def current_action_checks(repo, sha, check_runs):
+    """GitHub's latest check-runs filter can still return jobs from several Actions suites."""
+    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"], repo)
+    runs = [run for page in pages for run in page["workflow_runs"]]
+    latest = {}
+    for run in runs:
+        # A rerun keeps its original creation time and run ID.
+        retried_at = run["run_started_at"] if run["run_attempt"] > 1 else None
+        order = (retried_at or run["created_at"], run["id"])
+        source = run["head_repository"] or {}
+        key = (run["workflow_id"], run["event"], source.get("id", run["id"]), run["head_branch"])
+        if key not in latest or order > latest[key][0]:
+            latest[key] = (order, run)
+    current_runs = [run for _, run in latest.values()]
+    superseded = {run["check_suite_id"] for run in runs} - {run["check_suite_id"] for run in current_runs}
+    current = [check for check in check_runs if check["check_suite"]["id"] not in superseded]
+    # A replacement can be queued before GitHub creates any of its job checks.
+    return current + current_runs
+
+
 def checks(repo, sha):
-    """The bucket (pass, skipping, pending or fail) of each check run and commit status on
+    """The bucket (pass, skipping, pending or fail) of each current check and commit status on
     this commit, or [] with none. By commit, not by pull request: a pull request's checks
     are its current head's, which may have moved since."""
     buckets = []
     pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"], repo)
-    for run in (r for page in pages for r in page["check_runs"]):  # the latest run of each check
+    runs = [run for page in pages for run in page["check_runs"]]
+    if any((run.get("app") or {}).get("slug") == "github-actions" for run in runs):
+        runs = current_action_checks(repo, sha, runs)
+    for run in runs:
         if run["status"] != "completed":
             buckets.append("pending")
         elif run["conclusion"] in ("success", "neutral"):
