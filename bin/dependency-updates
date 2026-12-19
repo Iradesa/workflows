@@ -147,7 +147,13 @@ def enqueue(dag, params, run_id=None):
 
 def current_action_checks(repo, sha, check_runs):
     """GitHub's latest check-runs filter can still return jobs from several Actions suites."""
-    pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"], repo)
+    try:
+        pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"], repo)
+    except Fail as e:
+        # An App can read check runs on a private repository without Actions read access.
+        if str(e).endswith(("Resource not accessible by integration (HTTP 403)", "Not Found (HTTP 404)")):
+            return check_runs
+        raise
     runs = [run for page in pages for run in page["workflow_runs"]]
     latest = {}
     for run in runs:

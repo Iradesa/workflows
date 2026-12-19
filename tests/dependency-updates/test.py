@@ -392,9 +392,9 @@ def job(suite, conclusion, app="github-actions"):
             "status": "completed" if conclusion else "in_progress", "conclusion": conclusion}
 
 
-def workflow_run(suite, workflow, conclusion, event="pull_request"):
+def workflow_run(suite, workflow, conclusion, *, event="pull_request", branch="renovate/example", repository=1):
     return {"id": suite, "check_suite_id": suite, "workflow_id": workflow, "event": event,
-            "head_branch": "renovate/example", "head_repository": {"id": 1},
+            "head_branch": branch, "head_repository": {"id": repository},
             "created_at": f"2026-01-01T00:00:{suite:02}Z", "run_started_at": None, "run_attempt": 1,
             "status": "completed" if conclusion else "queued", "conclusion": conclusion}
 
@@ -423,7 +423,11 @@ for label, change, reason in (
     ("a failing job with the same name in another workflow", lambda f: f["check_run_pages"][A][0].__setitem__(
         2, job(4, "failure")), "a check did not pass"),
     ("a cancelled run of the same workflow triggered by push", lambda f: f["workflow_run_pages"][A][0].__setitem__(
-        0, workflow_run(1, 1, "cancelled", "push")), "a check did not pass"),
+        0, workflow_run(1, 1, "cancelled", event="push")), "a check did not pass"),
+    ("a cancelled run of the same workflow from another branch", lambda f: f["workflow_run_pages"][A][0].__setitem__(
+        0, workflow_run(1, 1, "cancelled", branch="topic")), "a check did not pass"),
+    ("a cancelled run of the same workflow from a fork", lambda f: f["workflow_run_pages"][A][0].__setitem__(
+        0, workflow_run(1, 1, "cancelled", repository=2)), "a check did not pass"),
     ("a failing job with the same name from a different app", lambda f: f["check_run_pages"][A][1].__setitem__(
         1, job(5, "failure", "other-app")), "a check did not pass"),
 ):
@@ -432,6 +436,32 @@ for label, change, reason in (
     code, out, calls = merge(fx)
     check(f"{label} refuses the merge", code == 4 and reason in out
           and not any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+
+fx = copy.deepcopy(rerun_fx)
+fx["check_run_pages"][A][1][0] = job(1, "failure")
+fx["check_run_pages"][A][0][1] = job(3, "skipped")
+fx["workflow_run_pages"][A][0][0] = workflow_run(1, 1, "failure")
+code, out, calls = merge(fx)
+check("a skipped job in the current run supersedes the earlier failure",
+      code == 0 and out.startswith("merged") and any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+
+fx = copy.deepcopy(rerun_fx)
+fx["workflow_run_error"] = "gh: Resource not accessible by integration (HTTP 403)"
+code, out, calls = merge(fx)
+check("without Actions read access all cancelled check runs still refuse the merge",
+      code == 4 and "a check did not pass" in out and not any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+fx["check_run_pages"][A] = [[job(3, "success")]]
+code, out, calls = merge(fx)
+check("without Actions read access a passing check still allows the merge",
+      code == 0 and out.startswith("merged") and any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+fx["workflow_run_error"] = "gh: Not Found (HTTP 404)"
+code, out, calls = merge(fx)
+check("an inaccessible Actions endpoint leaves the check-run gate in place",
+      code == 0 and out.startswith("merged") and any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+fx["workflow_run_error"] = "gh: Bad Gateway (HTTP 502)"
+code, out, calls = merge(fx)
+check("an unexpected Actions read error fails the workflow",
+      code == 1 and "HTTP 502" in out and not any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
 
 cases = [
     ("a failed check refuses", lambda f: f["checks"].__setitem__(A, ["fail"]), 4, "refused"),

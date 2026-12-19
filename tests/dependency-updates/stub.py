@@ -44,6 +44,8 @@ if name == "gh":
             buckets = fx["checks"].get(sha) or []
             out([{"check_runs": [{"status": RUN[b][0], "conclusion": RUN[b][1]} for b in buckets]}])
         if "/actions/runs?" in path:
+            if error := fx.get("workflow_run_error"):
+                sys.exit(error)
             sha = path.split("head_sha=")[1].split("&")[0]
             out([{"workflow_runs": page} for page in fx["workflow_run_pages"][sha]])
         if path.split("?")[0].endswith("/status"):
