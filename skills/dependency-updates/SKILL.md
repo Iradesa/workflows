@@ -34,27 +34,31 @@ You work from what the reader returns, the check results, and the pull request's
    Then check the head and the base again with `gh pr view <url> --json headRefOid,baseRefName`. When either changed while you gathered, start again from step 1.
 4. **Assess it:** `bash /workflows/main/skills/dependency-updates/scripts/assess.sh <scratch folder>`. It prints the dependencies, the findings, the notes and the unread versions, as [the schema](assets/findings.schema.json) describes. When it exits 1, run it once more; when it fails again, [escalate](#escalate).
 5. **Count the findings:** each of the reader's findings, each version in `unread`, and each failed check. An unread version is a finding because nobody has read what it changes.
-6. **Submit the review** on the reviewed head, as the `review` skill's GitHub surface reference says:
+6. **Submit the review** on the reviewed head using the `review` skill's GitHub surface instructions. Check the head and base immediately before and after submission. If either changed, follow the [merge outcomes](#merge) for a moved head or base before acting on the verdict.
    - **No findings:** `APPROVE`. The summary lists the dependencies and versions, and the notes worth knowing.
    - **Findings:** `REQUEST_CHANGES`, with one comment for each finding: the finding's summary and its evidence, or the failed check and its log's first error.
 7. **Go on:** approved, [merge it](#merge); with findings, [hand it to the fixer](#hand-it-to-the-fixer).
 
 ## Merge
 
-Run `/workflows/main/bin/dependency-updates merge <pull request URL> <approved head> <base branch> <base commit>`, with the base branch and base commit the assessed diff was built from. It starts the merge workflow, which holds the automation App's token, and waits for it. The workflow merges only a Renovate pull request, in a repository the workspace lists, that is still at that head and still targets that base branch. The branch must still be at the base commit, or at a commit after it that the head contains: a branch that was retargeted, rewound or rewritten would bring in commits nobody assessed. The checks and status contexts on that commit must have passed. When Actions run history is readable, the latest run of each workflow for the same trigger event and source branch counts. A head with no checks must be an hour old to give CI time to start. The latest verdicts on that head from our review Apps (`wyrd-codex[bot]` and `wyrd-claude[bot]`) must approve it, with none requesting changes; a verdict on an earlier head does not count either way. It then fast-forwards the base branch to the head, and refuses otherwise. The command prints the outcome and exits:
+Run `/workflows/main/bin/dependency-updates merge <pull request URL> <approved head> <base branch> <base commit>`, with the base branch and base commit the assessed diff was built from. It starts the merge workflow, which holds the automation App's token, and waits for it. The workflow merges only a Renovate pull request, in a repository the workspace lists, that is still at that head and still targets that base branch. The branch must still be at the base commit, or at a commit after it that the head contains: a branch that was retargeted, rewound or rewritten would bring in commits nobody assessed. The checks and status contexts on that commit must have passed. When Actions run history is readable, the latest run of each workflow for the same trigger event and source branch counts. A head with no checks must be an hour old to give CI time to start. The latest verdicts on that head from our review Apps (`wyrd-codex[bot]` and `wyrd-claude[bot]`) must approve it, with none requesting changes; a verdict on an earlier head does not count either way. It then fast-forwards the base branch to the head, and refuses otherwise. On **0 (merged)**, [finish](#finish).
 
-- **0, merged:** [finish](#finish).
-- **3, the head or the base moved:** do nothing more now. Renovate rebases the branch when its base moves, its checks run again, and the workflow messages you with the new head.
-- **4, refused, or 1, failed:** [escalate](#escalate), with what it printed. A retargeted or rewound base is refused: review the pull request again from the start, at its base as it is now.
+For **3 (moved), 4 (refused) or 1 (failed)**, read the reason and refresh the pull request as in step 1. Use the first matching case.
 
-> [!NOTE]
-> If the merge fails because CI hasn't completed, do not escalate. Set a wait for the CI to complete and then try again.
+- **Merged or closed** — [finish](#finish).
+- **Head changed, base retargeted or history rewritten** — [start a fresh review](#a-new-head). This includes a refusal because the base no longer follows the assessed commit.
+- **Only the base advanced and the head needs a rebase** — let Renovate rebase it. The workflow sends the new head after checks finish. Leave the thread available for that message. Repeating the same review cannot make the old head fast-forward.
+- **Checks pending or no checks yet within the one-hour grace period** — wait for completion or the grace deadline, then retry the merge with the original approved inputs.
+- **A check failed after approval** — [review again](#review-an-update) and count the failure as a finding.
+- **No approval on the current head** — check the submitted review and [review the current head](#a-new-head) yourself. If a verified approval still cannot be read by the merge workflow, escalate with both results.
+- **Outstanding request for changes** — [hand the findings to the fixer](#hand-it-to-the-fixer).
+- **Other refusal or failure** — [escalate](#escalate) with the command output.
 
 ## A new head
 
-When the workflow messages you that the pull request has a new head, review it again from the start, at the new head. The reviews and rounds so far stay on the pull request; a rebase by Renovate usually changes nothing in the assessment.
+You own the next review round. Whenever you discover a different head or receive a new-head message, [restart at step 1](#review-an-update) immediately without asking the operator or waiting for another notification. Use fresh checks, material and a new verdict for the current head and base. If that review is already underway, continue it. A request for another round in the general review instructions is yours to carry out.
 
-When the fixer is working on the pull request, its new heads are its own: send the message on to the fixer's thread instead.
+While a fixer is active, forward changes to its thread instead. The fixer owns the next round until it reports back.
 
 ## Hand it to the fixer
 
@@ -80,6 +84,8 @@ Set a one-time scheduled wake for 20 minutes after starting the fixer, bound to 
 On fixer completion, delete the pending wake and release its ledger entry. On a failed report or escalation while the fixer is still running, keep the wake to check for a stuck fixer, but do not escalate again while an answer is outstanding. This backstop handles a fixer that never sends a completion; it does not replace completion notifications.
 
 ## Escalate
+
+Before escalating, refresh the pull request. If a new revision has superseded the blocker, [review it](#a-new-head) instead.
 
 Reach the operator the thread works for, as the `contact` skill says: the operator `git operator` names. Say which pull request, what holds it, what has been tried, and what you need: whether to go on, and how, or to stop. Link the pull request and its reviews. When the head you reviewed has no verdict of yours yet, submit a `COMMENT` review on it whose body begins `Escalated:` and says why: until the head has an approval, a request for changes or that review, the workflow starts no other review. An inline reply does not count. Then end your turn, and do what the operator answers.
 

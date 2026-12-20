@@ -105,6 +105,8 @@ check("handle reviews the lowest-numbered ready update",
       p.returncode == 0 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), p.stdout + p.stderr)
 check("the first message names the skill and the reviewer role",
       start and "SKILL.md" in start[0]["stdin"] and "You are its reviewer" in start[0]["stdin"], start)
+check("the initial message assigns re-review of the current head",
+      start and "re-review of the current head yourself" in start[0]["stdin"], start)
 check("the reviewer is terra at high effort",
       start and start[0]["args"][start[0]["args"].index("--model") + 1] == "gpt-6.1-terra"
       and "reasoningEffort=high" in start[0]["args"], start)
@@ -128,6 +130,8 @@ moved = copy.deepcopy(BASE)
 moved["prs"][REPO][1]["headRefOid"] = C
 p, calls = run(["handle", REPO], moved)
 start = tools(calls, "t3-thread-start")
+check("the follow-up assigns re-review of the current head",
+      start and "re-review of the current head yourself" in start[0]["stdin"], start)
 check("a new head messages the saved thread as a new head",
       len(start) == 1 and "new head" in start[0]["stdin"] and "--send-message-if-exists" in start[0]["args"]
       and start[0]["args"][start[0]["args"].index("--thread-id") + 1] == "thread-1", start)

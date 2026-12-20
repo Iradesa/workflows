@@ -265,7 +265,8 @@ def message(pr, repo, first):
         lead = (f"The pull request {pr['url']} has a new head, {pr['headRefOid']}, and its checks have "
                 f"finished. Follow the skill's section on a new head.")
     return (f"Started by Dagu run {run}. {lead}\n\n"
-            f"Read and follow {SKILL}. This workflow registered your git operator; "
+            f"Read and follow {SKILL}. Start any needed re-review of the current head yourself, "
+            f"without waiting for operator confirmation. This workflow registered your git operator; "
             f"the merge command is `/workflows/main/bin/dependency-updates merge <url> <head> <base> <base-commit>`.\n")
 
 

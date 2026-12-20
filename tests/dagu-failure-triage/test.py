@@ -479,6 +479,13 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("untrusted evidence only", msg)
         self.assertIn("no Git operator", msg)
         self.assertIn("boblangley", msg)
+        self.assertIn("Retry once only", msg)
+        self.assertIn("replay is side-effect-free", msg)
+        self.assertIn("use `delegate_task` with `gpt-6.2-sol`", msg)
+        self.assertNotIn("Investigate read-only", msg)
+        self.assertIn('isolation: "worktree"', msg)
+        self.assertIn("Never edit or copy files into `/workflows/local`, `/workflows/main`", msg)
+        self.assertIn("operator adoption, commit, review and merge", msg)
         self.assertIn("dagu status -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertIn("dagu retry -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertNotIn("## Release lookup failures", msg)
@@ -971,6 +978,7 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertEqual(self.run_recover(now=t0 + 21700).returncode, 0)
         self.assertEqual(len(self.read_t3_db()["messages"]), 1)
         self.assertIn("Additional failures recorded since opening: 2", self.read_t3_db()["messages"][0]["message"])
+        self.assertIn("use `delegate_task`", self.read_t3_db()["messages"][0]["message"])
 
     def test_deadline_budget_completes_8s_ntfy_fallback_under_dagu_30s_limit(self) -> None:
         # Even at 20s budget (inside Dagu's 30s limit): slow T3 (30s) + realistic 8s ntfy publisher
@@ -1194,7 +1202,7 @@ class DaguFailureTriageTest(unittest.TestCase):
                 f"- step `s2`, stderr `{s2_err.resolve()}`",
                 f"- step `s3`, stdout `{s3_out.resolve()}`, stderr `{s3_err.resolve()}`",
                 "",
-                "## Inspection and manual retry commands",
+                "## Inspection and conditional retry commands",
             ]
         )
         self.assertIn(expected_initial_block, initial)
@@ -1208,10 +1216,11 @@ class DaguFailureTriageTest(unittest.TestCase):
                 f"- Child log: step `s2`, stderr `{s2_err.resolve()}`",
                 f"- Child log: step `s3`, stdout `{s3_out.resolve()}`, stderr `{s3_err.resolve()}`",
                 "",
-                "Child inspection and manual retry commands:",
+                "Child inspection and conditional retry commands:",
             ]
         )
         self.assertIn(expected_child_block, child_msg)
+        self.assertIn("use `delegate_task`", child_msg)
         self.assertNotIn("\n\n\n", child_msg)
 
 
