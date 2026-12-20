@@ -2,6 +2,8 @@
 # Assess a dependency update's untrusted material with a read-only reader.
 #
 # Usage: assess.sh <material folder> [question file]
+# The material folder must contain pr-comments.json, pr-reviews.json and
+# pr-review-comments.json, each containing the complete paginated API response.
 #
 # The reader is a Claude session given only the Read, Grep and Glob tools, in
 # restricted mode, inside the material folder: it can read the material and
@@ -11,7 +13,7 @@
 #
 # Environment:
 #   ASSESS_MODEL  the reader's model (default: claude-sonnet-5-5)
-# Exit: 0 assessed; 1 the reader failed or returned no assessment; 2 usage.
+# Exit: 0 assessed; 1 invalid discussion files or no assessment; 2 usage.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -25,6 +27,15 @@ if [[ -n $question && ! -f $question ]]; then
   echo "assess.sh: no such question file: $question" >&2
   exit 2
 fi
+
+for discussion_file in pr-comments.json pr-reviews.json pr-review-comments.json; do
+  if [[ ! -s $material/$discussion_file ]] ||
+     ! jq -e -s 'length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "array" and all(.[]; type == "object")))' \
+       "$material/$discussion_file" >/dev/null; then
+    echo "assess.sh: missing or invalid GitHub response in $discussion_file" >&2
+    exit 1
+  fi
+done
 
 prompt=$(cat "$here/assets/reader.md")
 if [[ -n $question ]]; then
