@@ -25,11 +25,10 @@ Look at the workspace itself, not just its configuration files: what is installe
 - **A rule this workspace breaks:** fix it. Changes to `/workflows/local` go through a worktree of its branch, `workspace/<name>`, under `/workflows/worktrees/local/`. Unlike other changes to that branch, which `/workflows/local/AGENTS.md` sends through a pull request, the manager commits and pushes straight to it: its report is the review. Never edit `/workflows/local` itself; its checkout fast-forwards after the push.
 - **A fix outside this workspace,** such as in a workspace repository or the devcontainer's definition: open a pull request, link it in the report, and do not wait for it.
 - **An option that fits:** when adopting it needs a choice only a person can make, such as which repositories to list, propose it in the report with your suggested settings and ask. Otherwise, adopt it as for a rule.
-- **Nothing to change:** say so in the report.
 
 ## 4. Report, record and settle
 
-1. **Post the report** to the forum, titled `Workspace standard: <workspace>`, with what changed in the standard, what you changed and where, and any question.
+1. **If you made a change, opened a pull request, or need a decision, post the report** to the forum, titled `Workspace standard: <workspace>`, with what changed in the standard, what you changed and where, and any question. If none of these applies, skip to step 3.
 2. **When a question is open,** end your turn and wait for the reply. Act on the answer, and reply in the same Discord thread with what you then changed.
 3. **Record the commit** once nothing is left open: `/workflows/main/bin/workspace-manager reconciled <target>`. The next run then reads only changes after it.
-4. **Clean up** your worktrees, and settle this thread.
+4. **Clean up** your worktrees and settle your own thread.
