@@ -45,7 +45,7 @@ MERGE_DAG = "/workflows/main/sub-dags/dependency-updates-merge.yml"
 SNIPPET = "50-dependency-updates.yml"
 RENOVATE = "renovate[bot]"
 BRANCH_PREFIX = "renovate/"
-APPROVERS = ("wyrd-codex[bot]", "wyrd-claude[bot]")
+GITHUB_APPS_CONFIG = "/etc/gh-vault-agent-app-token/config.yml"
 REVIEWER = ("codex", "gpt-6.1-terra", "reasoningEffort=high")
 NO_CHECKS_GRACE = 3600  # a head with no checks after this long has no CI
 THREAD_WAIT = int(os.environ.get("DEPENDENCY_UPDATES_THREAD_WAIT") or 4 * 3600)
@@ -89,6 +89,27 @@ def yq_json(path, expr="."):
     if out.returncode != 0:
         raise Fail(f"cannot read {path}: {out.stderr.strip()}")
     return json.loads(out.stdout or "null")
+
+
+def load_approvers():
+    """Read the review identities from the App map provisioned by workspace-ansible."""
+    try:
+        config = yq_json(GITHUB_APPS_CONFIG)
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read {GITHUB_APPS_CONFIG}: {e}") from e
+    if not isinstance(config, dict):
+        raise Fail(f"{GITHUB_APPS_CONFIG}: expected a GitHub App map")
+    harnesses = config.get("harnesses")
+    apps = config.get("apps")
+    approvers = []
+    for harness in ("codex", "claude"):
+        login = harnesses.get(harness) if isinstance(harnesses, dict) else None
+        if not isinstance(login, str) or not re.fullmatch(r"[a-z0-9-]+\[bot\]", login):
+            raise Fail(f"{GITHUB_APPS_CONFIG}: harnesses.{harness} must name a GitHub App bot login")
+        if not isinstance(apps, dict) or login not in apps:
+            raise Fail(f"{GITHUB_APPS_CONFIG}: harnesses.{harness} must reference a login under apps")
+        approvers.append(login)
+    return approvers
 
 
 def load_config():
@@ -318,16 +339,16 @@ def t3_threads_titled(project, title):
 ESCALATED = "Escalated:"  # how the skill's escalation review begins
 
 
-def is_verdict(r, head):
+def is_verdict(r, head, approvers):
     """An approval, a request for changes, or an escalation, from a review App on this
     head. Not any review: GitHub records each inline reply as a COMMENTED review."""
-    if r["user"]["login"] not in APPROVERS or r["commit_id"] != head:
+    if r["user"]["login"] not in approvers or r["commit_id"] != head:
         return False
     return r["state"] in ("APPROVED", "CHANGES_REQUESTED") or (
         r["state"] == "COMMENTED" and (r.get("body") or "").lstrip().startswith(ESCALATED))
 
 
-def verdict_given(repo, number, head):
+def verdict_given(repo, number, head, approvers):
     """Whether this head's review is over on GitHub: it has a verdict, or the pull request
     moved on from it or closed. A finished turn is not enough: a reviewer that waits for a
     check ends its turn and is woken later."""
@@ -335,7 +356,7 @@ def verdict_given(repo, number, head):
     if pr["state"] != "open" or pr["head"]["sha"] != head:
         return True
     reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"], repo)
-    return any(is_verdict(r, head) for page in reviews for r in page)
+    return any(is_verdict(r, head, approvers) for page in reviews for r in page)
 
 
 def t3_received(thread_id, head):
@@ -404,7 +425,7 @@ def reconcile_launch(cfg, repo, key, state_path, state):
     print(f"{repo}#{key}: adopted thread {found[0]} from a launch whose answer was lost")
 
 
-def wait(cfg, repo, key, state_path, state):
+def wait(cfg, repo, key, state_path, state, approvers):
     """Hold the review slot until this head's review is over. While it is held, every
     handle run waits on it again before it picks anything, so one thread runs at a time.
     It is released when the head has a verdict on GitHub, or the pull request moved on;
@@ -443,7 +464,7 @@ def wait(cfg, repo, key, state_path, state):
                            env=dict(os.environ, T3_THREAD_WAIT_TIMEOUT=str(max(1, int(left)))))
         print(w.stdout.strip())
         if w.returncode == 0:
-            if verdict_given(repo, key, entry["head"]):
+            if verdict_given(repo, key, entry["head"], approvers):
                 release(state_path, state, key, forget_head=False)
                 return
             # Its turn ended with no verdict, such as while it waits for a check
@@ -454,7 +475,7 @@ def wait(cfg, repo, key, state_path, state):
         raise Fail(f"{repo}#{key}: thread {thread_id} did not finish: {w.stderr.strip() or w.returncode}")
 
 
-def review(cfg, repo, pr, state_path, state):
+def review(cfg, repo, pr, state_path, state, approvers):
     key = str(pr["number"])
     saved = state.get(key, {})
     provider, model, option = REVIEWER
@@ -493,10 +514,10 @@ def review(cfg, repo, pr, state_path, state):
     state[key]["thread"] = thread_id
     save_state(state_path, state)
     print(f"{repo}#{pr['number']} at {pr['headRefOid'][:12]}: thread {thread_id} {fields.get('LINK', '')}")
-    wait(cfg, repo, key, state_path, state)
+    wait(cfg, repo, key, state_path, state, approvers)
 
 
-def wait_open(cfg):
+def wait_open(cfg, approvers):
     """Wait on every review thread still open, in any repository, before anything else:
     a wait that timed out leaves its thread running, and one thread runs at a time."""
     for name in sorted(os.listdir(state_dir("repos"))):
@@ -506,7 +527,7 @@ def wait_open(cfg):
         with open(path) as f:
             state = json.load(f)
         for key in [k for k, v in sorted(state.items()) if v.get("open")]:
-            wait(cfg, state[key].get("repo", name[:-5].replace("__", "/")), key, path, state)
+            wait(cfg, state[key].get("repo", name[:-5].replace("__", "/")), key, path, state, approvers)
 
 
 def cmd_handle(cfg, repo):
@@ -516,7 +537,8 @@ def cmd_handle(cfg, repo):
     if cfg is None or repo not in cfg["repos"]:
         print(f"{repo} is not listed; nothing to do")
         return 0
-    wait_open(cfg)
+    approvers = load_approvers()
+    wait_open(cfg, approvers)
     # Listed after the waits, which can take hours, so the inventory is current
     state_path, state = load_state(repo)
     prs = open_updates(repo)
@@ -530,7 +552,7 @@ def cmd_handle(cfg, repo):
     if picked is None:
         print(f"{repo}: nothing ready")
         return 0
-    review(cfg, repo, picked, state_path, state)
+    review(cfg, repo, picked, state_path, state, approvers)
     # Only after a review that finished: a failing one would otherwise queue itself forever
     if len(todo) > 1:
         enqueue(HANDLE_DAG, {"REPO": repo})
@@ -666,6 +688,7 @@ def decide(cfg, url, head, base, base_sha):
         return FAILED, str(cfg)
     if cfg is None or repo not in cfg["repos"]:
         return REFUSED, f"{repo} is not listed in this workspace's configuration"
+    approvers = load_approvers()
     pr = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
     if pr["user"]["login"] != RENOVATE:
         return REFUSED, f"its author is {pr['user']['login']}, not {RENOVATE}"
@@ -689,13 +712,13 @@ def decide(cfg, url, head, base, base_sha):
     reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"], repo)
     latest = {}
     for r in sorted((r for page in reviews for r in page), key=lambda r: r.get("submitted_at") or ""):
-        if (r["user"]["login"] in APPROVERS and r["commit_id"] == head
+        if (r["user"]["login"] in approvers and r["commit_id"] == head
                 and r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")):
             latest[r["user"]["login"]] = r
     if any(r["state"] == "CHANGES_REQUESTED" for r in latest.values()):
         return REFUSED, f"a reviewer's latest verdict on {head[:12]} requests changes"
     if not any(r["state"] == "APPROVED" for r in latest.values()):
-        return REFUSED, f"no approving review from {' or '.join(APPROVERS)} on {head[:12]}"
+        return REFUSED, f"no approving review from {' or '.join(approvers)} on {head[:12]}"
     now = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
     if now["head"]["sha"] != head or now["state"] != "open":
         return MOVED, f"its head moved to {now['head']['sha']} during the checks"

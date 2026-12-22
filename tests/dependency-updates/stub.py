@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""One stub for gh, dagu, t3, t3-thread-start, t3-thread-wait and git-operator, chosen by
-the name it is called as. It answers from $DU_FIXTURE and logs each call to $DU_LOG."""
+"""Redirect yq's system App config to a fixture. Other tools answer from $DU_FIXTURE
+and log each call to $DU_LOG."""
 import json
 import os
 import subprocess
 import sys
 
 name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+if name == "yq":
+    if args[-1] == "/etc/gh-vault-agent-app-token/config.yml":
+        args[-1] = os.environ["DU_APP_CONFIG"]
+    os.execv(os.environ["DU_REAL_YQ"], ["yq", *args])
+
 fx = json.load(open(os.environ["DU_FIXTURE"]))
 stdin = "" if sys.stdin.isatty() else sys.stdin.read()
 with open(os.environ["DU_LOG"], "a") as log:

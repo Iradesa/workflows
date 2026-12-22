@@ -14,10 +14,19 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, "bin", "dependency-updates")
-REPO = "wyrd-company/example"
+REPO = "TheLangleys/example"
 A, B, C, D, E = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40
 OLD = "2000-01-01T00:00:00Z"
 NOW = "2999-01-01T00:00:00Z"
+APP_CONFIG = """harnesses:
+  codex: langley-codex[bot]
+  claude: langley-claude[bot]
+apps:
+  langley-codex[bot]:
+    app_id: 1
+  langley-claude[bot]:
+    app_id: 2
+"""
 
 BASE = {
     "prs": {REPO: [
@@ -29,7 +38,7 @@ BASE = {
     "thread": "thread-1",
     "pull": {"user": {"login": "renovate[bot]"}, "state": "open", "merged": False,
              "head": {"sha": A, "repo": {"full_name": REPO}}, "base": {"ref": "main"}},
-    "reviews": [{"user": {"login": "wyrd-codex[bot]"}, "state": "APPROVED", "commit_id": A,
+    "reviews": [{"user": {"login": "langley-codex[bot]"}, "state": "APPROVED", "commit_id": A,
                  "submitted_at": "2026-01-01T00:00:00Z"}],
     "compare": "ahead",
     "patch": "ok",
@@ -39,7 +48,7 @@ BASE = {
 tmp = tempfile.mkdtemp()
 stubs = os.path.join(tmp, "bin")
 os.mkdir(stubs)
-for tool in ("gh", "dagu", "t3", "t3-thread-start", "t3-thread-wait", "git-operator"):
+for tool in ("gh", "dagu", "t3", "t3-thread-start", "t3-thread-wait", "git-operator", "yq"):
     os.symlink(os.path.join(HERE, "stub.py"), os.path.join(stubs, tool))
 config = os.path.join(tmp, "config.yml")
 with open(config, "w") as f:
@@ -47,8 +56,14 @@ with open(config, "w") as f:
 failures = []
 
 
-def run(args, fixture, stdin="", env_extra=None):
+def run(args, fixture, stdin="", env_extra=None, *, app_config=APP_CONFIG):
     fx_path, log_path = os.path.join(tmp, "fixture.json"), os.path.join(tmp, "log.jsonl")
+    app_path = os.path.join(tmp, "github-apps.yml")
+    if app_config is not None:
+        with open(app_path, "w") as f:
+            f.write(app_config)
+    elif os.path.exists(app_path):
+        os.remove(app_path)
     with open(fx_path, "w") as f:
         json.dump(fixture, f)
     open(log_path, "w").close()
@@ -58,9 +73,10 @@ def run(args, fixture, stdin="", env_extra=None):
     env = {
         "PATH": f"{stubs}:/usr/bin:/bin", "HOME": tmp, "DU_FIXTURE": fx_path, "DU_LOG": log_path,
         "DU_BIN": BIN, "DEPENDENCY_UPDATES_CONFIG": config,
+        "DU_APP_CONFIG": app_path, "DU_REAL_YQ": shutil.which("yq"),
         "DEPENDENCY_UPDATES_STATE": os.path.join(tmp, "state"),
         "DEPENDENCY_UPDATES_GIT_OPERATOR": os.path.join(stubs, "git-operator"),
-        "DEPENDENCY_UPDATES_YQ": shutil.which("yq"), "DEPENDENCY_UPDATES_POLL": "0.05",
+        "DEPENDENCY_UPDATES_POLL": "0.05",
         "DEPENDENCY_UPDATES_T3": os.path.join(stubs, "t3"), "DEPENDENCY_UPDATES_SLOT_POLL": "0.05",
         "DEPENDENCY_UPDATES_THREAD_WAIT": "1",
     }
@@ -91,7 +107,7 @@ p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/fo
 check("event queues a listed repository's Renovate branch",
       p.returncode == 0 and json.loads(tools(calls, "dagu")[0]["stdin"]) == {"REPO": REPO}, p.stderr)
 for label, ev in (("another branch", {"REPO": REPO, "BRANCH": "main"}),
-                  ("an unlisted repository", {"REPO": "wyrd-company/other", "BRANCH": "renovate/foo"})):
+                  ("an unlisted repository", {"REPO": "TheLangleys/other", "BRANCH": "renovate/foo"})):
     p, calls = run(["event"], BASE, json.dumps(ev))
     check(f"event ignores {label}", p.returncode == 0 and not tools(calls, "dagu"), calls)
 p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/foo"}),
@@ -162,7 +178,7 @@ start = tools(calls, "t3-thread-start")
 check("an old head with no checks is ready: the repository has no CI",
       len(start) == 1 and any(f"{REPO}#7" in a for a in start[0]["args"]), p.stdout + p.stderr)
 
-p, calls = run(["handle", "wyrd-company/other"], BASE)
+p, calls = run(["handle", "TheLangleys/other"], BASE)
 check("handle ignores an unlisted repository", p.returncode == 0 and not calls, calls)
 
 shutil.rmtree(os.path.join(tmp, "state"))
@@ -186,12 +202,12 @@ shutil.rmtree(os.path.join(tmp, "state"))
 late["wait"] = "timeout"
 p, calls = run(["handle", REPO], late)
 other = copy.deepcopy(BASE)
-other["prs"]["wyrd-company/second"] = [{"number": 1, "headRefOid": C, "url": "https://github.com/wyrd-company/second/pull/1"}]
+other["prs"]["TheLangleys/second"] = [{"number": 1, "headRefOid": C, "url": "https://github.com/TheLangleys/second/pull/1"}]
 other["checks"][C] = ["pass"]
 other["wait"] = "timeout"
 with open(config, "w") as f:
-    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}, wyrd-company/second]\n")
-p, calls = run(["handle", "wyrd-company/second"], other)
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}, TheLangleys/second]\n")
+p, calls = run(["handle", "TheLangleys/second"], other)
 check("an open thread in another repository holds back a new review",
       p.returncode == 1 and not tools(calls, "t3-thread-start"), calls)
 closed = copy.deepcopy(other)
@@ -200,7 +216,7 @@ p, calls = run(["handle", REPO], closed)
 check("closing the pull request does not drop its open thread",
       p.returncode == 1 and len(tools(calls, "t3-thread-wait")) == 1, calls)
 closed["wait"] = "ok"
-p, calls = run(["handle", "wyrd-company/second"], closed)
+p, calls = run(["handle", "TheLangleys/second"], closed)
 check("once the open thread finishes, the next review starts",
       p.returncode == 0 and len(tools(calls, "t3-thread-start")) == 1, p.stdout + p.stderr)
 with open(config, "w") as f:
@@ -218,13 +234,13 @@ def configure(text):
 
 
 shutil.rmtree(os.path.join(tmp, "state"))
-configure(f"operator: someone\nrepos:\n  {REPO}: /workspace/example/example\n  wyrd-company/second:\n"
+configure(f"operator: someone\nrepos:\n  {REPO}: /workspace/example/example\n  TheLangleys/second:\n"
           "project: /workspace/fallback\n")
 p, calls = run(["handle", REPO], BASE)
 start = tools(calls, "t3-thread-start")
 check("a mapped repository's thread opens in its own project",
       p.returncode == 0 and start and project_of(start[0]) == "/workspace/example/example", p.stdout + p.stderr)
-p, calls = run(["handle", "wyrd-company/second"], other)
+p, calls = run(["handle", "TheLangleys/second"], other)
 start = tools(calls, "t3-thread-start")
 check("a repository mapped to nothing uses project",
       start and project_of(start[0]) == "/workspace/fallback", p.stdout + p.stderr)
@@ -304,11 +320,16 @@ check("a verdict on the head frees it", p.returncode == 0 and not saved().get("o
       and saved().get("head") == A, p.stderr)
 
 shutil.rmtree(os.path.join(tmp, "state"))
-one["reviews"] = [{"user": {"login": "wyrd-codex[bot]"}, "state": "COMMENTED", "commit_id": A, "body": "",
+one["reviews"] = [{"user": {"login": "langley-codex[bot]"}, "state": "COMMENTED", "commit_id": A, "body": "",
                    "submitted_at": "2026-01-01T00:00:00Z"}]
 p, calls = run(["handle", REPO], one)
 check("an inline reply on the head is not a verdict", p.returncode == 1 and saved().get("open"), p.stderr)
 one["reviews"][0]["body"] = "Escalated: the reader failed twice"
+one["reviews"][0]["user"]["login"] = "wyrd-codex[bot]"
+p, calls = run(["handle", REPO], one)
+check("an escalation from another workspace's App keeps the slot",
+      p.returncode == 1 and saved().get("open") and "no verdict" in p.stderr, p.stderr)
+one["reviews"][0]["user"]["login"] = "langley-codex[bot]"
 p, calls = run(["handle", REPO], one)
 check("an escalation review on the head frees the slot", p.returncode == 0 and not saved().get("open"), p.stderr)
 one["reviews"] = BASE["reviews"]
@@ -377,8 +398,8 @@ check("catch-up queues each listed repository with an open update",
 URL = f"https://github.com/{REPO}/pull/5"
 
 
-def merge(fixture, head=A, base="main", base_sha=D):
-    p, calls = run(["merge", URL, head, base, base_sha], fixture)
+def merge(fixture, head=A, base="main", base_sha=D, *, app_config=APP_CONFIG):
+    p, calls = run(["merge", URL, head, base, base_sha], fixture, app_config=app_config)
     return p.returncode, p.stdout, calls
 
 
@@ -389,6 +410,28 @@ patch = [c for c in tools(calls, "gh") if "PATCH" in c["args"]]
 check("an approved, green update merges by fast-forward",
       code == 0 and out.startswith("merged") and patch and "force=false" in patch[0]["args"]
       and patch[0]["args"][3] == f"repos/{REPO}/git/refs/heads/main", out)
+
+foreign_review = copy.deepcopy(ok_fx)
+foreign_review["reviews"][0]["user"]["login"] = "wyrd-codex[bot]"
+code, out, calls = merge(foreign_review)
+check("an approval from another workspace's App cannot merge",
+      code == 4 and "no approving review from langley-codex[bot] or langley-claude[bot]" in out
+      and not any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+
+for label, app_config, reason in (
+    ("missing App config", None, "cannot read"),
+    ("malformed App config", "harnesses: [", "cannot read"),
+    ("missing Claude mapping", APP_CONFIG.replace("  claude: langley-claude[bot]\n", ""), "harnesses.claude"),
+    ("invalid Codex login", APP_CONFIG.replace("codex: langley-codex[bot]", "codex: human"), "harnesses.codex"),
+    ("unregistered Codex App", APP_CONFIG.replace("codex: langley-codex[bot]", "codex: unknown[bot]"),
+     "harnesses.codex must reference a login under apps"),
+):
+    p, calls = run(["handle", REPO], BASE, app_config=app_config)
+    check(f"{label} stops handle before launching", p.returncode == 1
+          and "/etc/gh-vault-agent-app-token/config.yml" in p.stderr and reason in p.stderr and not calls, p.stderr)
+    code, out, calls = merge(ok_fx, app_config=app_config)
+    check(f"{label} records a merge failure without calling GitHub", code == 1 and out.startswith("failed:")
+          and "/etc/gh-vault-agent-app-token/config.yml" in out and reason in out and not tools(calls, "gh"), out)
 
 
 def job(suite, conclusion, app="github-actions"):
@@ -476,9 +519,9 @@ cases = [
     ("a lost fast-forward race is moved", lambda f: f.__setitem__("patch", "notff"), 3, "moved"),
     ("an approval of another head refuses", lambda f: f["reviews"][0].__setitem__("commit_id", B), 4, "refused"),
     ("an approval from another identity refuses",
-     lambda f: f["reviews"][0]["user"].__setitem__("login", "wyrd-automation[bot]"), 4, "refused"),
+     lambda f: f["reviews"][0]["user"].__setitem__("login", "langley-automation[bot]"), 4, "refused"),
     ("a later request for changes refuses", lambda f: f["reviews"].append(
-        {"user": {"login": "wyrd-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": A,
+        {"user": {"login": "langley-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": A,
          "submitted_at": "2026-02-01T00:00:00Z"}), 4, "refused"),
 ]
 for label, mutate, want_code, want in cases:
@@ -490,9 +533,9 @@ for label, mutate, want_code, want in cases:
           and (not pushed or label.startswith("a lost")), f"{code} {out}")
 
 fx = copy.deepcopy(ok_fx)
-fx["reviews"] = [{"user": {"login": "wyrd-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": C,
+fx["reviews"] = [{"user": {"login": "langley-codex[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": C,
                   "submitted_at": "2026-01-01T00:00:00Z"},
-                 {"user": {"login": "wyrd-claude[bot]"}, "state": "APPROVED", "commit_id": A,
+                 {"user": {"login": "langley-claude[bot]"}, "state": "APPROVED", "commit_id": A,
                   "submitted_at": "2026-01-02T00:00:00Z"}]
 code, out, calls = merge(fx)
 check("a request for changes on an earlier head does not block an approval of this one", code == 0, out)
@@ -519,7 +562,7 @@ code, out, calls = merge(fx)
 checked = [c["args"] for c in tools(calls, "gh") if any("/check-runs" in a for a in c["args"])]
 check("checks are read for the approved commit", checked and any(f"/commits/{A}/" in a for a in checked[0]), checked)
 
-p, calls = run(["merge", f"https://github.com/wyrd-company/other/pull/5", A, "main", D], ok_fx)
+p, calls = run(["merge", f"https://github.com/TheLangleys/other/pull/5", A, "main", D], ok_fx)
 check("an unlisted repository is refused", p.returncode == 4 and "not listed" in p.stdout
       and not [c for c in tools(calls, "gh") if "PATCH" in c["args"]], p.stdout)
 
