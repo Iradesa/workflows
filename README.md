@@ -209,7 +209,7 @@ Mnemonic commits a project's memories to that project's branch of the `memory` r
 
 [`standard-memory-push`](standard/standard-memory-push.yml) runs in every workspace nightly at 00:30 UTC. [skills/memory-push](skills/memory-push/SKILL.md) has the details.
 
-`tests/memory-push/push.sh` exercises synchronization, skipped stores, conflicts, uncommitted files, refused and concurrent pushes, multiple push destinations, failed fetches and dry runs in temporary repositories. It wraps Git to verify that pushes are never forced.
+`tests/memory-push/push.sh` exercises synchronization, skipped stores, conflicts, uncommitted files, refused and concurrent pushes, multiple push destinations, failed fetches, corrupt Git objects and dry runs in temporary repositories. It wraps Git to verify that pushes are never forced.
 
 ## Dependency updates
 

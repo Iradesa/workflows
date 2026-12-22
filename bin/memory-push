@@ -143,9 +143,14 @@ push_already_present() {
     done <<<"$urls"
 }
 
-# Count what is uncommitted, without touching it
+# Count what is uncommitted. Status also refreshes the index for read-tree -u.
 dirty_note() {
     local entry xy staged=0 modified=0 untracked=0 total=0 skip_next
+    if ! git -C "$store" status --porcelain=v1 -z --untracked-files=all \
+        >"$scratch/status" 2>"$scratch/status.err"; then
+        fail "cannot read worktree status: $(first_line "$(<"$scratch/status.err")")"
+        return 1
+    fi
     while IFS= read -r -d '' entry; do
         xy=${entry:0:2}
         total=$((total + 1))
@@ -157,7 +162,7 @@ dirty_note() {
                 # A rename or copy carries its old path as a second record
                 case "$xy" in R? | C? | ?R | ?C) IFS= read -r -d '' skip_next ;; esac ;;
         esac
-    done < <(git -C "$store" status --porcelain=v1 -z --untracked-files=all 2>/dev/null)
+    done <"$scratch/status"
     if [ "$total" -eq 0 ]; then
         dirty="clean"
     else
@@ -248,9 +253,9 @@ process_store() {
             return
         fi
     fi
-    dirty_note
-    if ! branch=$(git -C "$store" symbolic-ref --quiet --short HEAD); then
-        branch="(detached)"
+    branch=$(git -C "$store" symbolic-ref --quiet --short HEAD) || branch="(detached)"
+    dirty_note || return
+    if [ "$branch" = "(detached)" ]; then
         skip "detached HEAD"
         return
     fi
