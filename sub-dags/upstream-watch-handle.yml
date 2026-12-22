@@ -33,10 +33,7 @@ steps:
         if [[ -n "$PROMPT_B64" ]]; then
           printf '%s' "$PROMPT_B64" | base64 --decode
         else
-          printf '%s @%s%s\n' \
-            'Load the `upstream` skill and follow its section on handling a change. Read the changes, then draft a reply or next step if one is needed. Ping' \
-            "$POSTING_LOGIN" \
-            "'s operator on Discord with the links, this thread and the draft, and end your turn. The operator approves the exact text here before anything is posted. If the thread has no registered Git operator, ask for one before committing."
+          printf '%s\n' 'Load the `upstream` skill and follow its section on handling a change, including its decision on notifying the operator. When no operator action is needed, snooze this thread without a deadline so it remains available for the next delivery. If the thread has no registered Git operator, ask for one before committing.'
         fi
       } | base64 --wrap=0
   - id: thread
