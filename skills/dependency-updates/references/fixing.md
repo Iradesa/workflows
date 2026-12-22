@@ -7,7 +7,7 @@ Read this when the reviewer of a dependency update hands it to you to fix. You m
 1. **Copy the git operator** the brief names, with `git operator set --from <thread>`. Your commits and pushes are made as that operator.
 2. **Check out the pull request's branch** in a worktree recorded in your ledger, as the `ledger` skill says.
 3. **Decide how to make it mergeable.** Use [Check the discussion](#check-the-discussion) to get the reader's account of the linked review. For each finding, change the repository's code or configuration to the dependency's new behaviour, take the migration step, or, when the update cannot be made safe, hold it at a version that can in the repository's Renovate configuration.
-4. **Make the change** on the pull request's branch with the smallest change that answers each finding, as the `executing` skill says for commits and proof. Run the repository's checks locally, then push.
+4. **Make the change** on the pull request's branch with the smallest change that answers each finding, as the `executing` skill says for commits and proof. Run the repository's checks before pushing and follow [isolated validation](../SKILL.md#validate-in-isolation) for checks that execute dependency code.
 5. **Keep the branch current.** Renovate stops updating a branch once someone else has pushed to it, so a base that moves is yours to follow: when the base is no longer an ancestor of the branch, rebase it on the base and push. The rebased head needs its own review.
 
 ## Review rounds
