@@ -27,7 +27,9 @@ You work from what the reader returns, the check results, and the pull request's
 
 When existing checks leave behavior affected by the update unverified, reviewers and fixers may run the repository's build or tests against the revision under review in a disposable container or sandbox. This includes running dependency scripts when the check needs them. A full build using the repository's devcontainer configuration can verify a new feature version when existing checks do not exercise its installation.
 
-Run dependency code only in the isolated environment and give it the files and access the check needs. Keep host credentials, the SSH agent, the host container socket, and writable mounts of the host workspace out of it. Use a disposable sandbox with its own build engine if the build needs access to a container runtime from inside the environment. Record the revision, command, and result, including anything the check could not verify.
+Use the `boat` skill with `--no-env` by default. When building or starting a devcontainer, use a disposable sandbox with its own container engine so mounts and privileges apply within that sandbox. Copy only the files the check needs. Keep workspace mounts, credentials, the SSH agent, and host sockets out of the environment. This isolation applies whenever the check executes dependency code, including tests and checks that need credentials. If the check cannot run within that boundary, report what blocks it.
+
+Save the command's output to `validation.log` in the reader's scratch folder without printing it. Use the exit status to report the command's result. When you need details from the log, use `assess.sh` with a question file asking the read-only reader to summarize them. Include the revision, command, result, and any limits in the review summary or fixer handoff.
 
 ## Review an update
 
@@ -42,10 +44,10 @@ Run dependency code only in the isolated environment and give it the files and a
 
    Then check the head and the base again with `gh pr view <url> --json headRefOid,baseRefName`. When either changed while you gathered, start again from step 1.
 4. **Assess it:** `bash /workflows/main/skills/dependency-updates/scripts/assess.sh <scratch folder>`. It prints the dependencies, findings, notes and unread versions described in [the schema](assets/findings.schema.json). On a missing or invalid discussion file, retry the fetch for that file once. If the assessment exits 1, rerun it once after correcting any failed fetch. If either retry fails, [escalate](#escalate).
-5. **Count the findings:** each of the reader's findings, including blockers from general comments and previous review findings that still apply, each version in `unread`, and each failed check. An unread version is a finding because nobody has read what it changes. Use [isolated validation](#validate-in-isolation) when the update needs a check that executes dependency code.
+5. **Count the findings:** each of the reader's findings, including blockers from general comments and previous review findings that still apply, each version in `unread`, and each failed check, including a failed [isolated validation](#validate-in-isolation). An unread version is a finding because nobody has read what it changes. If a validation needed for the verdict cannot be completed, [escalate](#escalate) with the blocker.
 6. **Submit the review** on the reviewed head using the `review` skill's GitHub surface instructions. Check the head and base immediately before and after submission. If either changed, follow the [merge outcomes](#merge) for a moved head or base before acting on the verdict.
    - **No findings:** `APPROVE`. The summary lists the dependencies and versions, and the notes worth knowing.
-   - **Findings:** `REQUEST_CHANGES`, with one comment for each finding: the finding's summary and its evidence, or the failed check and its log's first error.
+   - **Findings:** `REQUEST_CHANGES`, with one comment for each finding: the finding's summary and its evidence, or the failed check and its first error. For isolated validation, take error details from the reader's assessment of the saved log.
 7. **Go on:** approved, [merge it](#merge); with findings, [hand it to the fixer](#hand-it-to-the-fixer).
 
 ## Required discussion reads
