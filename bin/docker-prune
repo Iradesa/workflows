@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Prunes unused containers, networks, images, and BuildKit cache in Docker-in-Docker workspaces.
+# Always targets the workspace DinD Unix socket, never prunes volumes, and never touches a host
+# Docker daemon (docker-outside-of-docker) or an external Docker context/DOCKER_HOST.
+set -euo pipefail
+
+config_path="${DOCKER_PRUNE_CONFIG:-/etc/workspace/config.yml}"
+s6_rc_dir="${DOCKER_PRUNE_S6_RC_DIR:-/etc/s6-overlay/s6-rc.d/docker-in-docker}"
+readonly docker_host="unix:///var/run/docker.sock"
+until_filter="${DOCKER_PRUNE_UNTIL:-168h}"
+dry_run="${DOCKER_PRUNE_DRY_RUN:-}"
+mode="prune"
+
+usage() {
+    cat <<'EOF'
+Usage: docker-prune [--check] [--dry-run] [--until DURATION]
+
+Prune unused Docker containers, networks, images, and build cache older than
+DURATION (default: 168h) in Docker-in-Docker workspaces. Volumes are never pruned.
+
+Options:
+  --check           Exit 0 if this workspace runs Docker-in-Docker, 1 otherwise
+  --dry-run         Report disk usage and commands without pruning
+  --until DURATION  Only prune items older than DURATION (default: 168h)
+  -h, --help        Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check)
+            mode="check"
+            shift
+            ;;
+        --dry-run)
+            dry_run="1"
+            shift
+            ;;
+        --until)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo "docker-prune: --until requires a non-empty duration" >&2
+                exit 2
+            fi
+            until_filter="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "docker-prune: unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+run_docker() {
+    # Explicit --host with DOCKER_CONTEXT/DOCKER_HOST cleared ensures a saved CLI context
+    # or ambient DOCKER_HOST can never redirect pruning to an external daemon.
+    env -u DOCKER_CONTEXT -u DOCKER_HOST docker --host "$docker_host" "$@"
+}
+
+# Prints the top-level `docker` scalar from config_path, or empty when the file or key is absent.
+# Returns non-zero on YAML parse errors so callers fail closed rather than falling back.
+configured_docker_mode() {
+    [ -f "$config_path" ] || return 0
+    if command -v yq >/dev/null 2>&1; then
+        local raw
+        if ! raw="$(yq -r '.docker // ""' "$config_path")"; then
+            echo "docker-prune: failed to parse $config_path" >&2
+            return 1
+        fi
+        printf '%s' "$raw" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+        return 0
+    fi
+    # Match only top-level `docker:` (column 0) so nested mappings cannot shadow it.
+    awk '/^docker[[:space:]]*:/ {
+        sub(/^docker[[:space:]]*:[[:space:]]*/, "")
+        sub(/[[:space:]]*(#.*)?$/, "")
+        gsub(/^["'\'']|["'\'']$/, "")
+        gsub(/\r$/, "")
+        print
+        exit
+    }' "$config_path"
+}
+
+is_docker_in_docker() {
+    local docker_mode
+    if ! docker_mode="$(configured_docker_mode)"; then
+        return 1
+    fi
+    if [ -n "$docker_mode" ]; then
+        [ "$docker_mode" = "docker-in-docker" ]
+        return
+    fi
+    # Pre-rebuild workspace whose /etc/workspace/config.yml predates the docker key.
+    [ -d "$s6_rc_dir" ]
+}
+
+if [ "$mode" = "check" ]; then
+    is_docker_in_docker
+    exit $?
+fi
+
+if ! is_docker_in_docker; then
+    echo "docker-prune: skipping (workspace is not docker-in-docker)"
+    exit 0
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "docker-prune: docker CLI not found on PATH" >&2
+    exit 1
+fi
+
+if ! run_docker info >/dev/null 2>&1; then
+    echo "docker-prune: Docker daemon at ${docker_host} is not reachable" >&2
+    exit 1
+fi
+
+echo "=== Docker disk usage (before) ==="
+run_docker system df
+
+if [ -n "$dry_run" ] && [ "$dry_run" != "0" ] && [ "$dry_run" != "false" ]; then
+    echo "docker-prune: dry-run enabled; would run (against ${docker_host}):"
+    echo "  docker --host ${docker_host} container prune --force --filter until=${until_filter}"
+    echo "  docker --host ${docker_host} network prune --force --filter until=${until_filter}"
+    echo "  docker --host ${docker_host} image prune --all --force --filter until=${until_filter}"
+    echo "  docker --host ${docker_host} builder prune --all --force --filter until=${until_filter}"
+    exit 0
+fi
+
+echo "=== Pruning containers older than ${until_filter} ==="
+run_docker container prune --force --filter "until=${until_filter}"
+
+echo "=== Pruning networks older than ${until_filter} ==="
+run_docker network prune --force --filter "until=${until_filter}"
+
+echo "=== Pruning unused images older than ${until_filter} ==="
+run_docker image prune --all --force --filter "until=${until_filter}"
+
+echo "=== Pruning build cache older than ${until_filter} ==="
+run_docker builder prune --all --force --filter "until=${until_filter}"
+
+echo "=== Docker disk usage (after) ==="
+run_docker system df

@@ -1,0 +1,28 @@
+# Daily Docker cleanup for Docker-in-Docker workspaces. Checks /etc/workspace/config.yml
+# (docker: docker-in-docker, falling back to /etc/s6-overlay/s6-rc.d/docker-in-docker on
+# pre-rebuild workspaces) and skips workspaces without a local Docker daemon so host
+# sockets in docker-outside-of-docker workspaces are never pruned. Volumes are never pruned.
+description: Prune old unused Docker containers, networks, images, and build cache in Docker-in-Docker workspaces
+
+schedule: "15 4 * * *"
+catchup_window: ""
+timeout_sec: 600
+
+params:
+  # Only prune resources older than this duration.
+  - UNTIL: "168h"
+  # "1" reports disk usage and commands without pruning.
+  - DRY_RUN: ""
+
+steps:
+  - name: prune
+    preconditions:
+      - condition: "docker-prune --check"
+    env:
+      - DOCKER_PRUNE_UNTIL: ${UNTIL}
+      - DOCKER_PRUNE_DRY_RUN: ${DRY_RUN}
+    run: docker-prune
+
+handler_on:
+  failure:
+    run: notify-send --title "docker-prune failed" --priority high --message "Scheduled Docker prune failed in this workspace (Dagu run ${DAG_RUN_ID}). See the run's log."

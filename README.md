@@ -242,3 +242,7 @@ The workspace manager is a kind of job, not one thread: something triggers, and 
 - One thread runs at a time. While it is open, no other starts; it is done when it records its commit, or an operator settles or archives it. A thread open for a day sends one notification. The title ends with an attempt ID recorded before the launch, so a launch whose answer was lost is adopted, not started twice.
 
 `workspace-manager status` prints the job's state, kept in `~/.local/state/workspace-manager/standard.json`. Run `tests/workspace-manager/test.py` to exercise it against a scratch skills repository, with T3, `git-operator`, `notify-send` and Dagu stubbed.
+
+## Docker prune
+
+[`standard-docker-prune`](standard/standard-docker-prune.yml) runs daily at `04:15` and calls [`bin/docker-prune`](bin/docker-prune) to prune stopped containers, unused networks, unused images, and BuildKit build cache older than `168h` (overrideable with `UNTIL`, or previewed with `DRY_RUN=1`) while leaving volumes untouched. The step's precondition calls `docker-prune --check`, which reads `docker` from `/etc/workspace/config.yml` (falling back to `/etc/s6-overlay/s6-rc.d/docker-in-docker` on pre-rebuild workspaces) so only `docker-in-docker` workspaces run it and `none` or `docker-outside-of-docker` workspaces skip cleanly without touching a host Docker socket. Run `tests/docker-prune/test.sh` to exercise detection, prune commands, dry runs, failure handling, and isolated Dagu runs.
