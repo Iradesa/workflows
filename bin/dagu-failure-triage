@@ -18,7 +18,7 @@ Guarantees:
   from Dagu's ephemeral EXECUTION_LOG) and restricts paths to configured log roots.
 - Keeps raw output, parameters, and secrets out of launch prompts and ntfy alerts.
 - Enforces storm control: one open thread per DAG, 6-hour repeat digests, 6-hour
-  reopen cooldown requiring a fresh failure after expiry, and 5 new threads/hour
+  reopen cooldown with deferred launches, and 5 new threads/hour
   per workspace (counting reconciled creations exactly once).
 - For release-watch, forwards new release lookup failures to the open thread;
   batches child failures with unreadable logs for the recovery runner.
@@ -193,6 +193,11 @@ def load_state(state_file: Path) -> dict[str, Any]:
     base.setdefault("thread_creations", [])
     base.setdefault("outage", default_state()["outage"])
     base.setdefault("health_alerts", {})
+    for incident in base["incidents"].values():
+        # Legacy counts are cumulative and cannot distinguish reported repeats.
+        # Only an explicit pending update should be retried on upgrade.
+        if "reported_repeat_count" not in incident:
+            incident["reported_repeat_count"] = 0 if incident.get("pending_update") else int(incident.get("repeat_count") or 0)
     return base
 
 
@@ -807,20 +812,33 @@ def compute_backoff(cfg: dict[str, Any], attempts: int) -> float:
 
 
 def mark_incident_closed(incident: dict[str, Any]) -> None:
-    incident["state"] = "closed"
+    undelivered_repeats = int(incident.get("repeat_count") or 0) - int(incident.get("reported_repeat_count") or 0)
+    has_undelivered_work = (
+        undelivered_repeats > 0
+        or incident.get("pending_child_updates")
+        or incident.get("unknown_release_children")
+    )
+    incident["state"] = "pending" if has_undelivered_work else "closed"
     incident["thread_id"] = ""
     incident["thread_link"] = ""
     incident["title"] = ""
     incident["budget_recorded"] = False
     incident["budget_reserved_at"] = 0
-    incident["repeat_count"] = 0
+    incident["repeat_count"] = max(0, undelivered_repeats)
+    incident["reported_repeat_count"] = 0
     incident["recovery_attempts"] = 0
     incident["next_retry_at"] = 0
     incident["pending_update"] = False
-    incident["pending_child_updates"] = []
     incident["delivered_sub_runs"] = []
     incident["update_attempts"] = 0
     incident["update_next_retry_at"] = 0
+
+
+def repeat_digest_due(cfg: dict[str, Any], incident: dict[str, Any], now: float) -> bool:
+    return (
+        int(incident.get("repeat_count") or 0) > int(incident.get("reported_repeat_count") or 0)
+        and now >= float(incident.get("last_digest_at") or 0) + float(cfg.get("digest_interval_sec", 21600))
+    )
 
 
 def attempt_launch_for_incident(
@@ -833,16 +851,15 @@ def attempt_launch_for_incident(
 ) -> tuple[str, str]:
     """Try to launch a triage thread for `incident`.
 
-    Returns ('launched', thread_id), ('cooldown', reason), ('deferred', reason),
-    or ('t3_error', error_msg).
+    Returns ('launched', thread_id), ('deferred', reason), or ('t3_error', error_msg).
     """
     cooldown = float(cfg.get("reopen_cooldown_sec", 21600))
     last_created = float(incident.get("last_created_at") or 0)
-    # Reopen cooldown requires a fresh failure arriving AFTER expiry; do NOT
-    # queue a cooldown-suppressed failure as pending for `recover`.
-    if incident.get("state") == "closed" and last_created > 0 and (now - last_created) < cooldown:
-        incident["suppressed_in_cooldown"] = int(incident.get("suppressed_in_cooldown") or 0) + 1
-        return ("cooldown", "reopen_cooldown")
+    if last_created > 0 and now < last_created + cooldown:
+        incident["state"] = "pending"
+        incident["not_before"] = last_created + cooldown
+        incident["defer_reason"] = "reopen_cooldown"
+        return ("deferred", "reopen_cooldown")
 
     creations = prune_hourly_creations(state, now)
     max_per_hour = int(cfg.get("max_threads_per_hour", 5))
@@ -893,6 +910,7 @@ def attempt_launch_for_incident(
     incident["thread_link"] = str(res.get("link") or "")
     incident["last_created_at"] = now
     incident["last_digest_at"] = now
+    incident["reported_repeat_count"] = int(incident.get("repeat_count") or 0)
     incident["recovery_attempts"] = 0
     incident["next_retry_at"] = 0
     incident["not_before"] = 0
@@ -962,15 +980,10 @@ def deliver_open_thread_updates(
         incident["unknown_release_overflow"] = 0
         incident["unknown_release_due_at"] = 0
         incident["last_digest_at"] = now
+        incident["reported_repeat_count"] = int(incident.get("repeat_count") or 0)
 
     # 2. Send repeat digest if due (either scheduled on handle or retried via recover).
-    digest_interval = float(cfg.get("digest_interval_sec", 21600))
-    last_digest = float(incident.get("last_digest_at") or 0)
-    digest_due = (
-        int(incident.get("repeat_count") or 0) > 0
-        and (now - last_digest) >= digest_interval
-    )
-    if digest_due:
+    if repeat_digest_due(cfg, incident, now):
         ok, err = send_t3_message(
             str(incident["thread_id"]),
             build_digest_message(incident),
@@ -980,6 +993,7 @@ def deliver_open_thread_updates(
             incident["pending_update"] = True
             return ("t3_error", err)
         incident["last_digest_at"] = now
+        incident["reported_repeat_count"] = int(incident.get("repeat_count") or 0)
 
     incident["pending_update"] = False
     incident["update_attempts"] = 0
@@ -1137,6 +1151,7 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 "thread_id": "",
                 "thread_link": "",
                 "repeat_count": 0,
+                "reported_repeat_count": 0,
                 "last_root_run_id": root_run_id,
                 "coalesced_children": [dag_name] if is_child else [],
                 "delivered_sub_runs": [],
@@ -1223,12 +1238,7 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
 
         # Existing open thread: check status and deliver any queued child update or due digest.
         if incident.get("state") == "open" and incident.get("thread_id"):
-            digest_interval = float(cfg.get("digest_interval_sec", 21600))
-            digest_due = (
-                int(incident.get("repeat_count") or 0) > 0
-                and (now - float(incident.get("last_digest_at") or 0)) >= digest_interval
-            )
-            if digest_due:
+            if repeat_digest_due(cfg, incident, now):
                 incident["pending_update"] = True
 
             # Honor persisted open-thread retry backoff on incoming failures so
@@ -1263,7 +1273,7 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 return 0
             if outcome == "closed":
                 save_state_atomic(state_file, state)
-                # Fall through to evaluate reopening on this fresh failure!
+                # Fall through to launch or defer delivery of this failure.
             else:
                 attempts = int(incident.get("update_attempts") or 0) + 1
                 incident["update_attempts"] = attempts
@@ -1313,7 +1323,7 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 state["outage"]["last_error"] = ""
             save_state_atomic(state_file, state)
             return 0
-        if outcome in {"cooldown", "deferred"}:
+        if outcome == "deferred":
             save_state_atomic(state_file, state)
             return 0
 
@@ -1361,6 +1371,7 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
             if inc.get("state") == "open"
             and inc.get("thread_id")
             and (inc.get("pending_update") or inc.get("pending_child_updates")
+                 or repeat_digest_due(cfg, inc, now)
                  or (inc.get("unknown_release_children") and now >= float(inc.get("unknown_release_due_at") or 0)))
         ]
         open_updates.sort(key=lambda inc: float(inc.get("latest_event", {}).get("observed_at") or 0))
@@ -1391,7 +1402,7 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
                 break
             save_state_atomic(state_file, state)
 
-        # 2. Drain pending incident thread launches (outages & hourly-budget deferrals).
+        # 2. Drain pending incident thread launches (outages and storm-control deferrals).
         if not t3_unavailable:
             pending = [
                 inc

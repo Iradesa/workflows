@@ -486,6 +486,9 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn('isolation: "worktree"', msg)
         self.assertIn("Never edit or copy files into `/workflows/local`, `/workflows/main`", msg)
         self.assertIn("operator adoption, commit, review and merge", msg)
+        self.assertIn('`t3_thread_organize` using `action: "settle"`', msg)
+        self.assertIn("`t3_thread_launch` to start an independent top-level thread in the T3 project that owns the change", msg)
+        self.assertIn("For DAGs in `/workflows/local`, use the workspace's `workspace/<name>` branch", msg)
         self.assertIn("dagu status -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertIn("dagu retry -c /etc/dagu/config.yml --run-id run-101 t3code-stable-release-watch", msg)
         self.assertNotIn("## Release lookup failures", msg)
@@ -506,6 +509,8 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("Allow at most four wakes", msg)
         self.assertIn("A 404 may mean", msg)
         self.assertIn("these instructions and guardrails in the wake prompt", msg)
+        self.assertIn("Include the triage closeout instructions in each wake prompt", msg)
+        self.assertIn("A verified deliberate skip or a documented final handoff to the elected investigator completes triage", msg)
         self.assertIn("each (watch, repository, tag) independently", msg)
         self.assertIn("Schedule a separate wake for each new failed release", msg)
         self.assertIn("If the tag is in seen but neither pending nor delivered", msg)
@@ -739,7 +744,7 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("--run-id root-600 --sub-run-id sub-777", db["messages"][0]["message"])
         self.assertIn("child-fail-b", db["messages"][0]["message"])
 
-    def test_dedup_repeat_digest_settlement_and_fresh_failure_after_cooldown(self) -> None:
+    def test_dedup_and_repeat_digest(self) -> None:
         t0 = 10_000.0
         base = {
             "EVENT_TYPE": "dag.run.failed",
@@ -767,43 +772,61 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertEqual(messages[0]["selectors"], {})
 
-        # Cooldown test: settle cool-dag thread, failure at +2h stays CLOSED (never reopened by recover at +6h).
-        self.assertEqual(
-            self.run_handle(
-                {**base, "DAG_NAME": "cool-dag", "DAG_RUN_ID": "c-1", "RUN_PATH": "/dag-runs/cool-dag/c-1"},
-                now=t0,
-            ).returncode,
-            0,
-        )
         db = self.read_t3_db()
-        for t in db["threads"]:
-            if "cool-dag" in t["title"]:
-                t["settled"] = True
+        db["threads"][0]["settled"] = True
         (self.state / "t3.json").write_text(json.dumps(db))
+        self.assertEqual(self.run_recover(now=t0 + 43200).returncode, 0)
+        self.assertEqual(len(self.read_t3_db()["threads"]), 1)
 
-        # Failure inside cooldown (+2h) -> closes old incident, stays closed (no new thread).
-        self.assertEqual(
-            self.run_handle(
-                {**base, "DAG_NAME": "cool-dag", "DAG_RUN_ID": "c-2", "RUN_PATH": "/dag-runs/cool-dag/c-2"},
-                now=t0 + 7200,
-            ).returncode,
-            0,
-        )
+    def test_recovery_delivers_failures_from_before_and_after_settlement(self) -> None:
+        t0 = 10_000.0
+        for dag, fail_before_settlement in (("before-settlement", True), ("after-settlement", False)):
+            event = {
+                "EVENT_TYPE": "dag.run.failed",
+                "STATUS": "failed",
+                "DAG_NAME": dag,
+                "DAG_RUN_ID": f"{dag}-first",
+                "ATTEMPT_ID": "attempt-1",
+            }
+            repeat = {**event, "DAG_RUN_ID": f"{dag}-repeat"}
+            self.assertEqual(self.run_handle(event, now=t0).returncode, 0)
+            if fail_before_settlement:
+                self.assertEqual(self.run_handle(repeat, now=t0 + 3600).returncode, 0)
+            db = self.read_t3_db()
+            db["threads"][0]["settled"] = True
+            (self.state / "t3.json").write_text(json.dumps(db))
+            if not fail_before_settlement:
+                self.assertEqual(self.run_handle(repeat, now=t0 + 7200).returncode, 0)
+
+        self.assertEqual(self.run_recover(now=t0 + 21599).returncode, 0)
         self.assertEqual(len(self.read_t3_db()["threads"]), 2)
-
-        # Recover at +6h WITHOUT a fresh failure -> MUST NOT open a new thread!
         self.assertEqual(self.run_recover(now=t0 + 21600).returncode, 0)
-        self.assertEqual(len(self.read_t3_db()["threads"]), 2)
+        threads = self.read_t3_db()["threads"]
+        self.assertEqual(len(threads), 4)
+        self.assertIn("after-settlement-repeat", threads[0]["initialMessage"])
+        self.assertIn("before-settlement-repeat", threads[1]["initialMessage"])
 
-        # Fresh failure arriving AFTER cooldown (+6h + 10s) -> opens cool-dag #2!
-        self.assertEqual(
-            self.run_handle(
-                {**base, "DAG_NAME": "cool-dag", "DAG_RUN_ID": "c-3", "RUN_PATH": "/dag-runs/cool-dag/c-3"},
-                now=t0 + 21610,
-            ).returncode,
-            0,
-        )
-        self.assertEqual(len(self.read_t3_db()["threads"]), 3)
+    def test_recovery_skips_legacy_repeats_unless_an_update_is_pending(self) -> None:
+        t0 = 10_000.0
+        for dag, pending_update in (("legacy-settled", False), ("legacy-pending", True)):
+            first = {"EVENT_TYPE": "dag.run.failed", "DAG_NAME": dag, "DAG_RUN_ID": "first", "ATTEMPT_ID": "a1"}
+            self.assertEqual(self.run_handle(first, now=t0).returncode, 0)
+            repeat = {**first, "DAG_RUN_ID": f"{dag}-repeat"}
+            self.assertEqual(self.run_handle(repeat, now=t0 + 3600).returncode, 0)
+            db = self.read_t3_db()
+            db["threads"][0]["settled"] = True
+            (self.state / "t3.json").write_text(json.dumps(db))
+            state_path = self.triage_state / "state.json"
+            state = json.loads(state_path.read_text())
+            incident = state["incidents"][f"toolchain::{dag}"]
+            del incident["reported_repeat_count"]
+            incident["pending_update"] = pending_update
+            state_path.write_text(json.dumps(state))
+
+        self.assertEqual(self.run_recover(now=t0 + 21600).returncode, 0)
+        threads = self.read_t3_db()["threads"]
+        self.assertEqual(len(threads), 3)
+        self.assertIn("legacy-pending-repeat", threads[0]["initialMessage"])
 
     def test_reconciled_creation_counts_against_hourly_budget(self) -> None:
         self.write_config(max_threads_per_hour=1)
@@ -1221,6 +1244,7 @@ class DaguFailureTriageTest(unittest.TestCase):
         )
         self.assertIn(expected_child_block, child_msg)
         self.assertIn("use `delegate_task`", child_msg)
+        self.assertIn("## Close out triage", child_msg)
         self.assertNotIn("\n\n\n", child_msg)
 
 
