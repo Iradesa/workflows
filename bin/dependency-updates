@@ -707,8 +707,7 @@ def decide(cfg, url, head, base, base_sha):
         return REFUSED, "a check is still running"
     if any(b not in ("pass", "skipping") for b in buckets):
         return REFUSED, "a check did not pass"
-    # Verdicts are on a head: each approver's latest on this one counts, and a request for
-    # changes on an earlier head is answered by the commits after it
+    # GitHub decides whether requests on earlier heads block the ref update.
     reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"], repo)
     latest = {}
     for r in sorted((r for page in reviews for r in page), key=lambda r: r.get("submitted_at") or ""):
@@ -739,6 +738,13 @@ def decide(cfg, url, head, base, base_sha):
     if out.returncode != 0:
         if "fast forward" in out.stdout + out.stderr:
             return MOVED, f"{base} moved before the push"
+        try:
+            error = json.loads(out.stdout)
+        except ValueError:
+            error = None
+        if (isinstance(error, dict) and error.get("status") == "422"
+                and re.search(r"\b[1-9][0-9]* reviews? requesting changes\b", error.get("message", ""))):
+            return REFUSED, "GitHub requires an outstanding change request to be resolved"
         return FAILED, f"updating {base}: {(out.stdout + out.stderr).strip()}"
     return MERGED, f"{base} fast-forwarded to {head[:12]}"
 

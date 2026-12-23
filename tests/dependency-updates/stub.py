@@ -70,6 +70,15 @@ if name == "gh":
         if "/git/refs/" in path:
             if fx["patch"] == "ok":
                 out({"object": {"sha": args[-3][4:]}})
+            if fx["patch"] == "rules":
+                print('{"message":"Repository rule violations found","status":"422"}')
+                sys.exit(1)
+            if fx["patch"] in ("review", "reviews"):
+                count = "1 review" if fx["patch"] == "review" else "2 reviews"
+                out_message = f"Repository rule violations found\n\n{count} requesting changes and 1 approving review by reviewers with write access.\n\n"
+                print(json.dumps({"message": out_message, "status": "422"}))
+                print(f"gh: {out_message} (HTTP 422)", file=sys.stderr)
+                sys.exit(1)
             print('{"message":"Update is not a fast forward","status":"422"}')
             sys.exit(1)
         if "/pulls/" in path:

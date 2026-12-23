@@ -538,7 +538,26 @@ fx["reviews"] = [{"user": {"login": "langley-codex[bot]"}, "state": "CHANGES_REQ
                  {"user": {"login": "langley-claude[bot]"}, "state": "APPROVED", "commit_id": A,
                   "submitted_at": "2026-01-02T00:00:00Z"}]
 code, out, calls = merge(fx)
-check("a request for changes on an earlier head does not block an approval of this one", code == 0, out)
+check("an earlier request not enforced by GitHub permits a current-head approval", code == 0, out)
+fx["patch"] = "review"
+code, out, calls = merge(fx)
+check("GitHub's blocking earlier request refuses without failing the workflow",
+      code == 4 and "outstanding change request" in out and any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+
+fx = copy.deepcopy(ok_fx)
+fx["patch"] = "review"
+code, out, calls = merge(fx)
+check("a review that becomes blocking during the ref update is refused",
+      code == 4 and "outstanding change request" in out and any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
+p, calls = run(["merge-run", URL, A, "main", D], fx, env_extra={"OPERATOR": "automation"})
+check("a blocking review leaves the merge workflow step successful",
+      p.returncode == 0 and p.stdout.startswith("refused") and "outstanding change request" in p.stdout, p.stdout)
+fx["patch"] = "reviews"
+code, out, calls = merge(fx)
+check("multiple blocking reviews are refused", code == 4 and "outstanding change request" in out, out)
+fx["patch"] = "rules"
+code, out, calls = merge(fx)
+check("an unrelated ref update failure still fails", code == 1 and "Repository rule violations" in out, out)
 
 fx = copy.deepcopy(ok_fx)
 moved_pull = copy.deepcopy(fx["pull"])
