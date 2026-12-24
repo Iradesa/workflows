@@ -84,6 +84,8 @@ out, calls = run(["standard"], env_extra={"OPERATOR": "automation", "GIT_OPERATO
 s = starts(calls)
 check("never reconciled: starts one thread", out.returncode == 0 and len(s) == 1, out.stderr)
 check("never reconciled: asks for the whole standard", s and "never been reconciled" in s[0]["stdin"] and first in s[0]["stdin"])
+check("never reconciled: tells the thread to settle with t3_thread_organize",
+      s and '`t3_thread_organize` using `action: "settle"`' in s[0]["stdin"], s)
 check("never reconciled: on Sonnet, in the /workspace project",
       s and s[0]["args"][s[0]["args"].index("--model") + 1] == "claude-sonnet-5-5"
       and s[0]["args"][s[0]["args"].index("--project") + 1] == "/workspace")

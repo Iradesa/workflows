@@ -129,8 +129,9 @@ def message(base, target):
     return (f"Started by Dagu run {run}. You are this workspace's manager, on the job that keeps it "
             f"reconciled with the workspace standard, `{STANDARD}` in the skills copy at {skills()}. "
             f"{since} Reconcile it with skills commit {target}.\n\n"
-            f"Read and follow {SKILL}. This workflow registered your git operator. When you are done, "
-            f"run `/workflows/main/bin/workspace-manager reconciled {target}`.\n")
+            f"Read and follow {SKILL}. This workflow registered your git operator. When nothing is left "
+            f"open, run `/workflows/main/bin/workspace-manager reconciled {target}`, clean up, and settle "
+            f"this thread with `t3_thread_organize` using `action: \"settle\"`.\n")
 
 
 def thread_open(state):

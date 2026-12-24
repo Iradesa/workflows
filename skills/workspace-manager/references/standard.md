@@ -31,4 +31,5 @@ Look at the workspace itself, not just its configuration files: what is installe
 1. **If you made a change, opened a pull request, or need a decision, post the report** to the forum, titled `Workspace standard: <workspace>`, with what changed in the standard, what you changed and where, and any question. If none of these applies, skip to step 3.
 2. **When a question is open,** end your turn and wait for the reply. Act on the answer, and reply in the same Discord thread with what you then changed.
 3. **Record the commit** once nothing is left open: `/workflows/main/bin/workspace-manager reconciled <target>`. The next run then reads only changes after it.
-4. **Clean up** your worktrees and settle your own thread.
+4. **Clean up** any worktrees or other ledger entries you created.
+5. **Settle this thread** with `t3_thread_organize` using `action: "settle"` (omit `threadId`), including when nothing needed to be changed.
