@@ -90,9 +90,9 @@ cat >"$tmp/triage.json" <<JSON
   "dagu_data_dir": "$tmp/home/data",
   "dagu_log_roots": ["$tmp/home/logs"],
   "t3_project": "/workflows/local",
-  "t3_provider": "codex",
-  "t3_model": "gpt-6.1-terra",
-  "t3_options": ["reasoningEffort=high"],
+  "t3_provider": "antigravity",
+  "t3_model": "gemini-4-neon",
+  "t3_options": ["thought_level=high"],
   "state_dir": "$tmp/triage-state",
   "escalation_target": "boblangley",
   "max_threads_per_hour": 10,
@@ -126,9 +126,9 @@ steps:
       PROJECT: "/workflows/local"
       TITLE: "Shared sub-dag test thread"
       MESSAGE: "hello from t3-thread-start sub-dag"
-      PROVIDER: "codex"
-      MODEL: "gpt-6.1-terra"
-      OPTIONS: "reasoningEffort=high"
+      PROVIDER: "antigravity"
+      MODEL: "gemini-4-neon"
+      OPTIONS: "thought_level=high"
 YAML
 
 # 2. Clean success DAG

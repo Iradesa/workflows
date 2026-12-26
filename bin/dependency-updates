@@ -46,7 +46,7 @@ SNIPPET = "50-dependency-updates.yml"
 RENOVATE = "renovate[bot]"
 BRANCH_PREFIX = "renovate/"
 GITHUB_APPS_CONFIG = "/etc/gh-vault-agent-app-token/config.yml"
-REVIEWER = ("codex", "gpt-6.1-terra", "reasoningEffort=high")
+REVIEWER = ("antigravity", "gemini-4-neon", "thought_level=high")
 NO_CHECKS_GRACE = 3600  # a head with no checks after this long has no CI
 THREAD_WAIT = int(os.environ.get("DEPENDENCY_UPDATES_THREAD_WAIT") or 4 * 3600)
 MERGE_WAIT = 900
@@ -102,7 +102,7 @@ def load_approvers():
     harnesses = config.get("harnesses")
     apps = config.get("apps")
     approvers = []
-    for harness in ("codex", "claude"):
+    for harness in ("antigravity", "claude"):
         login = harnesses.get(harness) if isinstance(harnesses, dict) else None
         if not isinstance(login, str) or not re.fullmatch(r"[a-z0-9-]+\[bot\]", login):
             raise Fail(f"{GITHUB_APPS_CONFIG}: harnesses.{harness} must name a GitHub App bot login")
@@ -390,6 +390,10 @@ def reconcile_send(repo, key, state_path, state):
     return False
 
 
+def thread_provider(thread):
+    return thread.get("providerInstanceId") or thread.get("provider")
+
+
 def release(state_path, state, key, forget_head, drop_thread=False):
     entry = state[key]
     entry["open"] = False
@@ -425,12 +429,12 @@ def reconcile_launch(cfg, repo, key, state_path, state):
     print(f"{repo}#{key}: adopted thread {found[0]} from a launch whose answer was lost")
 
 
-def wait(cfg, repo, key, state_path, state, approvers):
+def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
     """Hold the review slot until this head's review is over. While it is held, every
     handle run waits on it again before it picks anything, so one thread runs at a time.
     It is released when the head has a verdict on GitHub, or the pull request moved on;
-    when the thread failed, or T3 no longer has it, so the head is sent again; and when
-    an operator settles or archives the thread."""
+    when the thread failed, uses another provider, or T3 no longer has it, so the head
+    is sent again; and when an operator settles or archives the thread."""
     entry = state[key]
     if not entry.get("thread"):
         reconcile_launch(cfg, repo, key, state_path, state)
@@ -451,6 +455,15 @@ def wait(cfg, repo, key, state_path, state, approvers):
         if thread.get("settled") or thread.get("archived"):
             print(f"{repo}#{key}: thread {thread_id} was settled or archived; its slot is free")
             release(state_path, state, key, forget_head=False, drop_thread=True)
+            return
+        tp = thread_provider(thread)
+        if tp and tp != REVIEWER[0]:
+            done = verdict_given(repo, key, entry["head"], approvers)
+            log(f"{repo}#{key}: thread {thread_id} uses {tp}, not {REVIEWER[0]}; "
+                + ("its slot is free" if done else "requeueing on the current reviewer"))
+            release(state_path, state, key, forget_head=not done, drop_thread=True)
+            if not done and requeue_repo and repo in cfg["repos"]:
+                enqueue(HANDLE_DAG, {"REPO": repo})
             return
         if not registered:  # again, in case the last run failed here
             register_operator(thread_id, cfg["operator"])
@@ -480,9 +493,10 @@ def review(cfg, repo, pr, state_path, state, approvers):
     saved = state.get(key, {})
     provider, model, option = REVIEWER
     thread = saved.get("thread")
-    if thread:  # a thread T3 lost, or an operator settled, gets no more messages
+    if thread:  # a thread T3 lost, an operator settled, or another provider gets no more messages
         shown = t3_thread(thread)
-        if shown is None or shown.get("settled") or shown.get("archived"):
+        tp = thread_provider(shown) if shown else None
+        if shown is None or shown.get("settled") or shown.get("archived") or (tp and tp != provider):
             thread = None
     # Never by title: an unrelated thread may share it. By the saved thread, or a new one
     # whose title is unique to this attempt, recorded before it is sent: when the answer
@@ -517,7 +531,7 @@ def review(cfg, repo, pr, state_path, state, approvers):
     wait(cfg, repo, key, state_path, state, approvers)
 
 
-def wait_open(cfg, approvers):
+def wait_open(cfg, approvers, current_repo=None):
     """Wait on every review thread still open, in any repository, before anything else:
     a wait that timed out leaves its thread running, and one thread runs at a time."""
     for name in sorted(os.listdir(state_dir("repos"))):
@@ -527,7 +541,8 @@ def wait_open(cfg, approvers):
         with open(path) as f:
             state = json.load(f)
         for key in [k for k, v in sorted(state.items()) if v.get("open")]:
-            wait(cfg, state[key].get("repo", name[:-5].replace("__", "/")), key, path, state, approvers)
+            entry_repo = state[key].get("repo", name[:-5].replace("__", "/"))
+            wait(cfg, entry_repo, key, path, state, approvers, requeue_repo=(entry_repo != current_repo))
 
 
 def cmd_handle(cfg, repo):
@@ -538,7 +553,7 @@ def cmd_handle(cfg, repo):
         print(f"{repo} is not listed; nothing to do")
         return 0
     approvers = load_approvers()
-    wait_open(cfg, approvers)
+    wait_open(cfg, approvers, current_repo=repo)
     # Listed after the waits, which can take hours, so the inventory is current
     state_path, state = load_state(repo)
     prs = open_updates(repo)

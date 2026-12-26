@@ -12,7 +12,7 @@
 # to them. It prints what it found as JSON that matches assets/findings.schema.json.
 #
 # Environment:
-#   ASSESS_MODEL  the reader's model (default: claude-sonnet-5-5)
+#   ASSESS_MODEL  the reader's model (default: claude-haiku-5-5)
 # Exit: 0 assessed; 1 invalid discussion files or no assessment; 2 usage.
 set -euo pipefail
 
@@ -43,7 +43,7 @@ if [[ -n $question ]]; then
 fi
 
 out=$(cd "$material" && claude -p \
-  --model "${ASSESS_MODEL:-claude-sonnet-5-5}" \
+  --model "${ASSESS_MODEL:-claude-haiku-5-5}" \
   --restricted --strict-mcp-config \
   --tools "Read,Grep,Glob" \
   --permission-mode dontAsk \

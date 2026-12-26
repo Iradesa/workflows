@@ -102,8 +102,10 @@ if name == "t3":
         if fx.get("t3_down"):
             print("connect ECONNREFUSED", file=sys.stderr)
             sys.exit(1)
-        out({"thread": {"threadId": args[2], "status": "idle", "settled": args[2] in fx.get("settled", []),
-                        "archived": False}, "messages": fx.get("messages", [])})
+        provider = fx.get("providers", {}).get(args[2], "antigravity")
+        out({"thread": {"threadId": args[2], "providerInstanceId": provider, "status": "idle",
+                        "settled": args[2] in fx.get("settled", []), "archived": False},
+             "messages": fx.get("messages", [])})
     if args[:2] == ["thread", "list"]:
         if args[args.index("--project") + 1] in fx.get("no_projects", []):
             print(f"No T3 Code project matches '{args[3]}'. Pass a project id or a path inside a project.")

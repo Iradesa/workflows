@@ -198,9 +198,9 @@ class DaguFailureTriageTest(unittest.TestCase):
             "dagu_data_dir": str(self.dagu_data),
             "dagu_log_roots": [str(self.dagu_logs)],
             "t3_project": "/workflows/local",
-            "t3_provider": "codex",
-            "t3_model": "gpt-6.1-terra",
-            "t3_options": ["reasoningEffort=high"],
+            "t3_provider": "antigravity",
+            "t3_model": "gemini-4-neon",
+            "t3_options": ["thought_level=high"],
             "state_dir": str(self.triage_state),
             "escalation_target": "boblangley",
             "digest_interval_sec": 21600,
@@ -387,9 +387,9 @@ class DaguFailureTriageTest(unittest.TestCase):
                 str(BIN_DIR / "t3-thread-start"),
                 "--project", "/workflows/local",
                 "--title", "Incident A",
-                "--provider", "codex",
-                "--model", "gpt-6.1-terra",
-                "--option", "reasoningEffort=high",
+                "--provider", "antigravity",
+                "--model", "gemini-4-neon",
+                "--option", "thought_level=high",
                 "--json",
                 "--message", "Investigate failure",
             ],
@@ -406,9 +406,9 @@ class DaguFailureTriageTest(unittest.TestCase):
         db = self.read_t3_db()
         self.assertEqual(len(db["threads"]), 1)
         t = db["threads"][0]
-        self.assertEqual(t["provider"], "codex")
-        self.assertEqual(t["model"], "gpt-6.1-terra")
-        self.assertEqual(t["options"], ["reasoningEffort=high"])
+        self.assertEqual(t["provider"], "antigravity")
+        self.assertEqual(t["model"], "gemini-4-neon")
+        self.assertEqual(t["options"], ["thought_level=high"])
         env_entries = [json.loads(l) for l in (self.state / "t3-env.jsonl").read_text().splitlines()]
         for entry in env_entries:
             self.assertNotIn("OPERATOR", entry)
@@ -422,9 +422,9 @@ class DaguFailureTriageTest(unittest.TestCase):
                 str(BIN_DIR / "t3-thread-start"),
                 "--project", "/workflows/local",
                 "--title", "Incident A",
-                "--provider", "codex",
-                "--model", "gpt-6.1-terra",
-                "--option", "reasoningEffort=high",
+                "--provider", "antigravity",
+                "--model", "gemini-4-neon",
+                "--option", "thought_level=high",
                 "--message", "Second try",
             ],
             env=self.base_env(),
@@ -1246,6 +1246,30 @@ class DaguFailureTriageTest(unittest.TestCase):
         self.assertIn("use `delegate_task`", child_msg)
         self.assertIn("## Close out triage", child_msg)
         self.assertNotIn("\n\n\n", child_msg)
+
+    def test_default_config_uses_antigravity_neon_high(self) -> None:
+        cfg = json.loads(self.cfg_path.read_text())
+        for key in ("t3_provider", "t3_model", "t3_options"):
+            cfg.pop(key, None)
+        self.cfg_path.write_text(json.dumps(cfg, indent=2))
+        proc = self.run_handle(
+            {
+                "EVENT_TYPE": "dag.run.failed",
+                "STATUS": "failed",
+                "DAG_NAME": "default-model-dag",
+                "DAG_RUN_ID": "run-default-model",
+                "ATTEMPT_ID": "att-1",
+                "RUN_PATH": "/dag-runs/default-model-dag/run-default-model",
+            },
+            now=90_000.0,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        db = self.read_t3_db()
+        self.assertEqual(len(db["threads"]), 1)
+        t = db["threads"][0]
+        self.assertEqual(t["provider"], "antigravity")
+        self.assertEqual(t["model"], "gemini-4-neon")
+        self.assertEqual(t["options"], ["thought_level=high"])
 
 
 if __name__ == "__main__":

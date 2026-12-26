@@ -10,10 +10,10 @@ To turn this on in a workspace, or change which repositories it reviews, read [s
 
 | Role | Model | Started by | Does |
 |---|---|---|---|
-| Reviewer | `gpt-6.1-terra`, effort `high` | The workflow | Assesses the update, reviews it, and merges it or hands it to the fixer |
-| Reader | `claude-sonnet-5-5`, through `scripts/assess.sh` | The reviewer, the fixer and the fix reviewer | Reads the untrusted material and returns findings |
+| Reviewer | `gemini-4-neon`, effort `high` (Antigravity) | The workflow | Assesses the update, reviews it, and merges it or hands it to the fixer |
+| Reader | `claude-haiku-5-5`, through `scripts/assess.sh` | The reviewer, the fixer and the fix reviewer | Reads the untrusted material and returns findings |
 | Fixer | `gpt-6.2-sol`, effort `high` | The reviewer | Makes an update with findings mergeable, has it reviewed, and merges it |
-| Fix reviewer | `claude-sonnet-5-5` | The fixer | Reviews the fixer's change |
+| Fix reviewer | `claude-sonnet-5-6`, effort `medium` | The fixer | Reviews the fixer's change |
 
 ## The material is untrusted
 
@@ -86,7 +86,7 @@ GH_REPO="$REPO" gh api graphql --paginate \
 
 ## Merge
 
-Run `/workflows/main/bin/dependency-updates merge <pull request URL> <approved head> <base branch> <base commit>`, with the base branch and base commit the assessed diff was built from. It starts the merge workflow, which holds the automation App's token, and waits for it. The workflow merges only a Renovate pull request, in a repository the workspace lists, that is still at that head and still targets that base branch. The branch must still be at the base commit, or at a commit after it that the head contains: a branch that was retargeted, rewound or rewritten would bring in commits nobody assessed. The checks and status contexts on that commit must have passed. When Actions run history is readable, the latest run of each workflow for the same trigger event and source branch counts. A head with no checks must be an hour old to give CI time to start. At least one configured review App's latest verdict on that head must approve it, and none may request changes. The workflow takes both review App logins from `harnesses.codex` and `harnesses.claude` in `/etc/gh-vault-agent-app-token/config.yml`. Only verdicts on the assessed head count for this check. The workflow then fast-forwards the base to the head. GitHub may still enforce a request for changes from an earlier head or another reviewer and refuse the fast-forward. On **0 (merged)**, [finish](#finish).
+Run `/workflows/main/bin/dependency-updates merge <pull request URL> <approved head> <base branch> <base commit>`, with the base branch and base commit the assessed diff was built from. It starts the merge workflow, which holds the automation App's token, and waits for it. The workflow merges only a Renovate pull request, in a repository the workspace lists, that is still at that head and still targets that base branch. The branch must still be at the base commit, or at a commit after it that the head contains: a branch that was retargeted, rewound or rewritten would bring in commits nobody assessed. The checks and status contexts on that commit must have passed. When Actions run history is readable, the latest run of each workflow for the same trigger event and source branch counts. A head with no checks must be an hour old to give CI time to start. At least one configured review App's latest verdict on that head must approve it, and none may request changes. The workflow takes both review App logins from `harnesses.antigravity` and `harnesses.claude` in `/etc/gh-vault-agent-app-token/config.yml`. Only verdicts on the assessed head count for this check. The workflow then fast-forwards the base to the head. GitHub may still enforce a request for changes from an earlier head or another reviewer and refuse the fast-forward. On **0 (merged)**, [finish](#finish).
 
 For **3 (moved), 4 (refused) or 1 (failed)**, read the reason and refresh the pull request as in step 1. Use the first matching case.
 
