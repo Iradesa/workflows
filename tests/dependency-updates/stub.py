@@ -122,8 +122,15 @@ if name == "t3-thread-wait":
     result = fx.get("wait", "ok")
     if result == "ok":
         out("STATUS=completed")
-    print(f"thread {args[0]} " + ("ended failed: boom" if result == "ended" else "still running after 1s"),
-          file=sys.stderr)
+    if diagnostic := fx.get("wait_diagnostic"):
+        print(diagnostic, file=sys.stderr)
+    status = fx.get("wait_timeout_status", "waiting")
+    message = {
+        "ended": "ended failed: boom",
+        "error": "t3 thread show failed 3 times in a row",
+        "timeout": f"still {status} after {os.environ['T3_THREAD_WAIT_TIMEOUT']}s",
+    }[result]
+    print(f"thread {args[0]} {message}", file=sys.stderr)
     sys.exit(1)
 if name == "git-operator":
     if fx.get("operator_fails"):

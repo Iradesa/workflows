@@ -187,17 +187,36 @@ late = copy.deepcopy(BASE)
 late["wait"] = "timeout"
 p, calls = run(["handle", REPO], late)
 check("a wait that times out fails the run and queues nothing",
-      p.returncode == 1 and len(tools(calls, "t3-thread-start")) == 1 and not tools(calls, "dagu"), p.stderr)
+      p.returncode == 1 and len(tools(calls, "t3-thread-start")) == 1 and not tools(calls, "dagu")
+      and saved().get("open"), p.stderr)
 p, calls = run(["handle", REPO], late)
-check("the next run waits on the open thread again before it starts another",
-      p.returncode == 1 and not tools(calls, "t3-thread-start") and len(tools(calls, "t3-thread-wait")) == 1, calls)
+check("a repeated timeout defers work and keeps the same review slot",
+      p.returncode == 0 and "review is still pending" in p.stderr and saved().get("open")
+      and not tools(calls, "t3-thread-start") and not tools(calls, "dagu")
+      and len(tools(calls, "t3-thread-wait")) == 1, p.stderr)
+with_diagnostic = dict(late, wait_timeout_status="running", wait_diagnostic="connect ECONNREFUSED")
+p, calls = run(["handle", REPO], with_diagnostic)
+check("a recovered T3 read error before the timeout still defers work",
+      p.returncode == 0 and "review is still pending" in p.stderr and saved().get("open")
+      and not tools(calls, "t3-thread-start") and not tools(calls, "dagu"), p.stderr)
+without_status = dict(late, wait_timeout_status="unknown")
+p, calls = run(["handle", REPO], without_status)
+check("a timeout before the helper gets a status still defers work",
+      p.returncode == 0 and "review is still pending" in p.stderr and saved().get("open")
+      and not tools(calls, "t3-thread-start") and not tools(calls, "dagu"), p.stderr)
+late["wait"] = "error"
+p, calls = run(["handle", REPO], late)
+check("a T3 read error after a timeout still fails",
+      p.returncode == 1 and "show failed" in p.stderr and saved().get("open")
+      and not tools(calls, "t3-thread-start"), p.stderr)
 late["wait"] = "ended"
 p, calls = run(["handle", REPO], late)
-late["wait"] = "ok"
+late["wait"] = "timeout"
 p2, calls2 = run(["handle", REPO], late)
 start = tools(calls2, "t3-thread-start")
-check("a thread that failed is sent its head again",
-      p.returncode == 1 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), calls2)
+check("a thread that failed is sent its head again with a fresh timeout alert",
+      p.returncode == p2.returncode == 1 and len(start) == 1
+      and any(f"{REPO}#5" in a for a in start[0]["args"]), calls2)
 
 shutil.rmtree(os.path.join(tmp, "state"))
 late["wait"] = "timeout"
@@ -210,12 +229,12 @@ with open(config, "w") as f:
     f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}, TheLangleys/second]\n")
 p, calls = run(["handle", "TheLangleys/second"], other)
 check("an open thread in another repository holds back a new review",
-      p.returncode == 1 and not tools(calls, "t3-thread-start"), calls)
+      p.returncode == 0 and not tools(calls, "t3-thread-start") and saved().get("open"), calls)
 closed = copy.deepcopy(other)
 closed["prs"][REPO] = []
 p, calls = run(["handle", REPO], closed)
 check("closing the pull request does not drop its open thread",
-      p.returncode == 1 and len(tools(calls, "t3-thread-wait")) == 1, calls)
+      p.returncode == 0 and len(tools(calls, "t3-thread-wait")) == 1 and saved().get("open"), calls)
 closed["wait"] = "ok"
 p, calls = run(["handle", "TheLangleys/second"], closed)
 check("once the open thread finishes, the next review starts",
@@ -315,6 +334,10 @@ p, calls = run(["handle", REPO], one)
 check("a finished turn with no verdict on the head keeps the slot",
       p.returncode == 1 and saved().get("open") and len(tools(calls, "t3-thread-wait")) > 1 and "no verdict" in p.stderr,
       p.stderr)
+p, calls = run(["handle", REPO], one)
+check("another completed turn without a verdict defers work after the first timeout",
+      p.returncode == 0 and "review is still pending" in p.stderr and saved().get("open")
+      and not tools(calls, "t3-thread-start") and not tools(calls, "dagu"), p.stderr)
 one["reviews"] = BASE["reviews"]
 p, calls = run(["handle", REPO], one)
 check("a verdict on the head frees it", p.returncode == 0 and not saved().get("open")
@@ -329,7 +352,8 @@ one["reviews"][0]["body"] = "Escalated: the reader failed twice"
 one["reviews"][0]["user"]["login"] = "wyrd-gemini[bot]"
 p, calls = run(["handle", REPO], one)
 check("an escalation from another workspace's App keeps the slot",
-      p.returncode == 1 and saved().get("open") and "no verdict" in p.stderr, p.stderr)
+      p.returncode == 0 and saved().get("open") and "no verdict" in p.stderr
+      and "review is still pending" in p.stderr, p.stderr)
 one["reviews"][0]["user"]["login"] = "langley-gemini[bot]"
 p, calls = run(["handle", REPO], one)
 check("an escalation review on the head frees the slot", p.returncode == 0 and not saved().get("open"), p.stderr)

@@ -429,19 +429,30 @@ def reconcile_launch(cfg, repo, key, state_path, state):
     print(f"{repo}#{key}: adopted thread {found[0]} from a launch whose answer was lost")
 
 
+def review_timed_out(state_path, state, key, reason):
+    if state[key].get("timeout_reported"):
+        log(f"{reason}; review is still pending, deferring this handle run")
+        return False
+    state[key]["timeout_reported"] = True
+    save_state(state_path, state)
+    raise Fail(f"{reason}; it keeps the slot")
+
+
 def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
     """Hold the review slot until this head's review is over. While it is held, every
     handle run waits on it again before it picks anything, so one thread runs at a time.
     It is released when the head has a verdict on GitHub, or the pull request moved on;
     when the thread failed, uses another provider, or T3 no longer has it, so the head
-    is sent again; and when an operator settles or archives the thread."""
+    is sent again; and when an operator settles or archives the thread. Returns whether
+    the slot is free. The first timeout for an open review fails the run. Later timeouts
+    defer while keeping the slot. Other wait errors still fail."""
     entry = state[key]
     if not entry.get("thread"):
         reconcile_launch(cfg, repo, key, state_path, state)
         if not entry.get("open"):
-            return
+            return True
     if entry.get("sending") and not reconcile_send(repo, key, state_path, state):
-        return
+        return True
     entry = state[key]
     thread_id = entry["thread"]
     deadline = time.monotonic() + THREAD_WAIT
@@ -451,11 +462,11 @@ def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
         if thread is None:
             log(f"{repo}#{key}: T3 no longer has thread {thread_id}; the head is sent again")
             release(state_path, state, key, forget_head=True, drop_thread=True)
-            return
+            return True
         if thread.get("settled") or thread.get("archived"):
             print(f"{repo}#{key}: thread {thread_id} was settled or archived; its slot is free")
             release(state_path, state, key, forget_head=False, drop_thread=True)
-            return
+            return True
         tp = thread_provider(thread)
         if tp and tp != REVIEWER[0]:
             done = verdict_given(repo, key, entry["head"], approvers)
@@ -464,28 +475,36 @@ def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
             release(state_path, state, key, forget_head=not done, drop_thread=True)
             if not done and requeue_repo and repo in cfg["repos"]:
                 enqueue(HANDLE_DAG, {"REPO": repo})
-            return
+            return True
         if not registered:  # again, in case the last run failed here
             register_operator(thread_id, cfg["operator"])
             registered = True
         left = deadline - time.monotonic()
+        label = f"{repo}#{key}: thread {thread_id}"
         if left <= 0:
-            raise Fail(f"{repo}#{key}: thread {thread_id} has given no verdict on {entry['head'][:12]} "
-                       f"after {THREAD_WAIT}s; it keeps the slot")
+            return review_timed_out(state_path, state, key,
+                                    f"{label} has given no verdict on {entry['head'][:12]} after {THREAD_WAIT}s")
+        timeout = max(1, int(left))
         w = subprocess.run([env("DEPENDENCY_UPDATES_T3_WAIT", "t3-thread-wait"), thread_id],
                            capture_output=True, text=True,
-                           env=dict(os.environ, T3_THREAD_WAIT_TIMEOUT=str(max(1, int(left)))))
+                           env=dict(os.environ, T3_THREAD_WAIT_TIMEOUT=str(timeout)))
         print(w.stdout.strip())
         if w.returncode == 0:
             if verdict_given(repo, key, entry["head"], approvers):
                 release(state_path, state, key, forget_head=False)
-                return
+                return True
             # Its turn ended with no verdict, such as while it waits for a check
             time.sleep(min(float(env("DEPENDENCY_UPDATES_SLOT_POLL", "60")), max(0, left)))
             continue
-        if " ended " in w.stderr:
+        error = w.stderr.strip()
+        # The helper writes its outcome last, after any transient T3 diagnostics.
+        # A deadline can arrive before the helper reads a status.
+        outcome = error.rsplit("\n", 1)[-1]
+        if re.fullmatch(rf"thread {re.escape(thread_id)} still [a-z_]+ after {timeout}s", outcome):
+            return review_timed_out(state_path, state, key, f"{repo}#{key}: {outcome}")
+        if " ended " in error:
             release(state_path, state, key, forget_head=True)
-        raise Fail(f"{repo}#{key}: thread {thread_id} did not finish: {w.stderr.strip() or w.returncode}")
+        raise Fail(f"{label} did not finish: {error or w.returncode}")
 
 
 def review(cfg, repo, pr, state_path, state, approvers):
@@ -542,7 +561,9 @@ def wait_open(cfg, approvers, current_repo=None):
             state = json.load(f)
         for key in [k for k, v in sorted(state.items()) if v.get("open")]:
             entry_repo = state[key].get("repo", name[:-5].replace("__", "/"))
-            wait(cfg, entry_repo, key, path, state, approvers, requeue_repo=(entry_repo != current_repo))
+            if not wait(cfg, entry_repo, key, path, state, approvers, requeue_repo=(entry_repo != current_repo)):
+                return False
+    return True
 
 
 def cmd_handle(cfg, repo):
@@ -553,7 +574,8 @@ def cmd_handle(cfg, repo):
         print(f"{repo} is not listed; nothing to do")
         return 0
     approvers = load_approvers()
-    wait_open(cfg, approvers, current_repo=repo)
+    if not wait_open(cfg, approvers, current_repo=repo):
+        return 0
     # Listed after the waits, which can take hours, so the inventory is current
     state_path, state = load_state(repo)
     prs = open_updates(repo)
