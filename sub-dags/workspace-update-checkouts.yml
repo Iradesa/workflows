@@ -1,4 +1,4 @@
-# Fast-forwards the workspace's registered Git checkouts after a push to the
+# Updates the workspace's registered Git checkouts after a push to the
 # branch they track. /workflows/main and /workflows/local are always registered;
 # /workflows/local/checkouts.yml adds more, by path or glob. bin/workspace-checkouts
 # documents the registry and the rules.
@@ -11,7 +11,7 @@
 # Enqueue it once with no params to write the snippet from scratch:
 #
 #   dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-update-checkouts.yml
-description: Fast-forward the registered checkouts that track the pushed branch, then refresh their Trowel subscriptions
+description: Update the registered checkouts that track the pushed branch, then refresh their Trowel subscriptions
 
 # Shared with the other workspace-update DAGs, so updates apply one at a time.
 queue: workspace-update

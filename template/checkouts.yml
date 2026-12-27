@@ -1,4 +1,4 @@
-# Git checkouts this workspace fast-forwards when their branch is pushed, by path or
+# Git checkouts this workspace updates when their branch is pushed, by path or
 # glob. /workflows/main and /workflows/local are always included. Each checkout's
 # repository and branch are read from the checkout: the branch it is on and the
 # remote branch that tracks. See /workflows/main/bin/workspace-checkouts.
