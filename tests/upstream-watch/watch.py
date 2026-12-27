@@ -13,10 +13,12 @@ import json
 import atexit
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -36,14 +38,91 @@ else:
 class Fake(http.server.BaseHTTPRequestHandler):
     routes = {}   # path (without query) -> body
     hits = []
+    hit_times = []
+    faults = {}   # key -> list of fault actions (int status, "drop", ("sleep", sec), ("drip", count, size, interval))
+    lock = threading.Lock()
     editor = None
     reviews = []
     rollup = None
     reasons = {}
 
+    def _apply_fault(self, key):
+        with Fake.lock:
+            Fake.hits.append(key)
+            Fake.hit_times.append((key, time.monotonic()))
+            queue = Fake.faults.get(key)
+            fault = queue.pop(0) if queue else None
+        if fault is None:
+            return False
+        if isinstance(fault, int):
+            self.send_response(fault)
+            self.end_headers()
+            return True
+        if fault == "drop":
+            self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "sleep":
+            time.sleep(fault[1])
+            self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "drip":
+            _, count, size, interval = fault
+            chunk = b" " * size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(count * size))
+            self.end_headers()
+            for _ in range(count):
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True
+                    return True
+                time.sleep(interval)
+            return True
+        if isinstance(fault, tuple) and fault[0] == "eof-after-headers":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(fault[1]))
+            self.end_headers()
+            self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "slow-headers":
+            _, count, interval = fault
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                self.wfile.flush()
+                for i in range(count):
+                    self.wfile.write(f"X-Pad-{i}: value\r\n".encode())
+                    self.wfile.flush()
+                    time.sleep(interval)
+            except OSError:
+                pass
+            self.close_connection = True
+            return True
+        if isinstance(fault, tuple) and fault[0] == "slow-chunked":
+            _, count, interval = fault
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for _ in range(count):
+                try:
+                    self.wfile.write(b"0")
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True
+                    return True
+                time.sleep(interval)
+            self.close_connection = True
+            return True
+        raise ValueError(f"unknown fault: {fault!r}")
+
     def do_GET(self):
         path, _, query = self.path.partition("?")
-        Fake.hits.append(path)
+        if self._apply_fault(path):
+            return
         if path not in Fake.routes:
             self.send_response(404)
             self.end_headers()
@@ -70,13 +149,16 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.send_header("Link", link)
         self.send_header("ETag", etag)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        Fake.hits.append("POST " + self.path)
-        request = json.loads(self.rfile.read(n))
+        raw = self.rfile.read(n)
+        if self._apply_fault("POST " + self.path):
+            return
+        request = json.loads(raw)
         query, variables = request["query"], request["variables"]
         if "RemovedFromMergeQueueEvent" in query:
             data = {"nodes": [{"id": rid, "reason": Fake.reasons.get(rid)} for rid in variables["ids"]]}
@@ -102,6 +184,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
         body = json.dumps({"data": data}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -110,6 +193,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
 API = f"http://127.0.0.1:{server.server_port}"
 
@@ -172,7 +256,11 @@ class Case:
                         UPSTREAM_WATCHES=f"{self.dir}/upstream-watches.yml",
                         UPSTREAM_WATCH_STATE=f"{self.dir}/state",
                         UPSTREAM_WATCH_DAGU=f"{self.dir}/dagu", UPSTREAM_WATCH_DAGU_CONFIG="/dev/null",
-                        UPSTREAM_WATCH_NOW="2026-11-21T00:00:00Z")
+                        UPSTREAM_WATCH_NOW="2026-11-21T00:00:00Z",
+                        UPSTREAM_WATCH_API_TIMEOUT="30",
+                        UPSTREAM_WATCH_API_RETRIES="2",
+                        UPSTREAM_WATCH_API_BACKOFF="2",
+                        UPSTREAM_WATCH_POLL_BUDGET="480")
         with open(f"{self.dir}/dagu", "w") as f:
             f.write(f"""#!/usr/bin/env bash
 [ -f {self.dir}/dagu-fail ] && {{ echo "Error: queue is down" >&2; exit 1; }}
@@ -213,16 +301,21 @@ exit 0
         Fake.reviews = copy.deepcopy(self.reviews)
         Fake.reasons = copy.deepcopy(self.reasons)
         Fake.routes = copy.deepcopy(r)
+        Fake.faults = {}
 
     def touch(self, t="2026-11-21T00:00:00Z"):
         self.issue["updated_at"] = t
         self.publish()
 
-    def run(self, *args, now=None):
+    def run(self, *args, now=None, env=None):
         e = dict(self.env)
         if now:
             e["UPSTREAM_WATCH_NOW"] = now
-        Fake.hits = []
+        if env:
+            e.update(env)
+        with Fake.lock:
+            Fake.hits = []
+            Fake.hit_times = []
         return subprocess.run([BIN, *args], capture_output=True, text=True, env=e)
 
     def add(self, *args):
@@ -1245,6 +1338,238 @@ check("clearing settings does not re-enqueue seen events", c.run("poll").returnc
 c = Case("add-delivery-settings", kind="pull")
 check("add stores both optional delivery settings", c.add("--thread-id", target, "--prompt", prompt).returncode == 0
       and c.watches()[0]["thread_id"] == target and c.watches()[0]["prompt"] == prompt)
+
+# --- API retry and backoff handling -------------------------------------------
+
+c = Case("api-retries-5xx")
+c.add()
+c.timeline.append(comment(3, "maintainer", "after 5xx", "MEMBER", "2026-11-21T00:00:00Z"))
+c.touch()
+Fake.faults = {"/repos/acme/tool/issues/7": [502, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0.1"})
+q = c.enqueued()
+issue_times = [t for k, t in Fake.hit_times if k == "/repos/acme/tool/issues/7"]
+check("api recovers after transient HTTP 502 and 503 with exponential backoff",
+      r.returncode == 0 and len(q) == 1 and "issuecomment-3" in q[0]["CHANGES"]
+      and len(issue_times) == 3
+      and issue_times[1] - issue_times[0] >= 0.08
+      and issue_times[2] - issue_times[1] >= 0.16
+      and (issue_times[2] - issue_times[1]) > (issue_times[1] - issue_times[0])
+      and "retrying in 0.1s (1/2)" in r.stderr and "retrying in 0.2s (2/2)" in r.stderr)
+Fake.faults = {"/repos/acme/tool/issues/7": [504], "/repos/acme/tool/issues/7/timeline": [500]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("api recovers after HTTP 500 and 504 while preserving 304 ETag handling",
+      r.returncode == 0 and len(c.enqueued()) == 1
+      and Fake.hits == ["/repos/acme/tool/issues/7", "/repos/acme/tool/issues/7",
+                        "/repos/acme/tool/issues/7/timeline", "/repos/acme/tool/issues/7/timeline"])
+
+c = Case("api-retries-network")
+c.add()
+c.timeline.append(comment(3, "maintainer", "after timeout", "MEMBER", "2026-11-21T00:00:00Z"))
+c.touch()
+Fake.faults = {"/repos/acme/tool/issues/7": [("sleep", 0.35), "drop"]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("api recovers after transient timeout and dropped connection",
+      r.returncode == 0 and len(q) == 1 and "issuecomment-3" in q[0]["CHANGES"]
+      and Fake.hits.count("/repos/acme/tool/issues/7") == 3 and "timed out" in r.stderr)
+c.timeline.append(comment(4, "maintainer", "after truncated body", "MEMBER", "2026-11-21T00:05:00Z"))
+c.touch("2026-11-21T00:05:00Z")
+Fake.faults = {"/repos/acme/tool/issues/7": [("eof-after-headers", 25)]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("api retries when connection drops after fixed-length headers",
+      r.returncode == 0 and len(q) == 2 and "issuecomment-4" in q[1]["CHANGES"]
+      and Fake.hits.count("/repos/acme/tool/issues/7") == 2)
+
+c = Case("graphql-retries")
+c.add()
+Fake.editor = {"login": "maintainer"}
+c.issue["body"] = "edited once"
+c.touch("2026-11-21T00:01:00Z")
+Fake.faults = {"POST /graphql": [502, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("graphql recovers after transient HTTP 502 and 503",
+      r.returncode == 0 and len(q) == 1 and "description edited by @maintainer" in q[0]["CHANGES"]
+      and Fake.hits.count("POST /graphql") == 3)
+c.issue["body"] = "edited twice"
+c.touch("2026-11-21T00:02:00Z")
+Fake.faults = {"POST /graphql": [("sleep", 0.35), "drop"]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("graphql recovers after transient timeout and dropped connection",
+      r.returncode == 0 and len(q) == 2 and "description edited by @maintainer" in q[1]["CHANGES"]
+      and Fake.hits.count("POST /graphql") == 3 and "timed out" in r.stderr)
+c.issue["body"] = "edited thrice"
+c.touch("2026-11-21T00:03:00Z")
+Fake.faults = {"POST /graphql": [("eof-after-headers", 25)]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+q = c.enqueued()
+check("graphql retries when connection drops after fixed-length headers",
+      r.returncode == 0 and len(q) == 3 and "description edited by @maintainer" in q[2]["CHANGES"]
+      and Fake.hits.count("POST /graphql") == 2)
+
+c = Case("no-retry-4xx-and-304")
+c.add()
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("304 responses are not retried",
+      r.returncode == 0 and Fake.hits == ["/repos/acme/tool/issues/7", "/repos/acme/tool/issues/7/timeline"])
+for code in (403, 404):
+    Fake.faults = {"/repos/acme/tool/issues/7": [code]}
+    r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+    check(f"api does not retry HTTP {code}",
+          r.returncode == 1 and f"HTTP {code}" in r.stderr and Fake.hits == ["/repos/acme/tool/issues/7"])
+Fake.editor = {"login": "maintainer"}
+c.issue["body"] = "edited for graphql 4xx"
+c.touch("2026-11-21T00:01:00Z")
+for code in (403, 404):
+    Fake.faults = {"POST /graphql": [code]}
+    r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+    check(f"graphql does not retry HTTP {code}",
+          r.returncode == 1 and str(code) in r.stderr and Fake.hits.count("POST /graphql") == 1)
+
+c = Case("no-retry-httpfail-semantics", kind="pull")
+c.branch_checks = [{"context": "ci"}]
+c.publish()
+c.add()
+Fake.faults = {"/repos/acme/tool/branches/main": [403]}
+r = c.run("poll", now="2026-11-21T00:15:00Z", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("callers keep HttpFail 403 handling without retrying",
+      r.returncode == 0 and not c.enqueued() and Fake.hits.count("/repos/acme/tool/branches/main") == 1)
+
+c = Case("retries-exhausted")
+c.add()
+Fake.faults = {"/repos/acme/tool/issues/7": [503, 503, 503, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("api fails non-zero when 5xx retries are exhausted",
+      r.returncode == 1 and "GET /repos/acme/tool/issues/7: HTTP 503" in r.stderr
+      and "failed watches: acme/tool#7" in r.stderr and Fake.hits == ["/repos/acme/tool/issues/7"] * 3)
+Fake.faults = {"/repos/acme/tool/issues/7": [("sleep", 0.35)] * 4}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("api fails non-zero when timeout retries are exhausted",
+      r.returncode == 1 and "timed out" in r.stderr and "failed watches: acme/tool#7" in r.stderr
+      and Fake.hits == ["/repos/acme/tool/issues/7"] * 3)
+Fake.editor = {"login": "maintainer"}
+c.issue["body"] = "edited for graphql exhaustion"
+c.touch("2026-11-21T00:01:00Z")
+Fake.faults = {"POST /graphql": [503, 503, 503, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("graphql fails non-zero when 5xx retries are exhausted",
+      r.returncode == 1 and "POST /graphql:" in r.stderr and "503" in r.stderr
+      and "failed watches: acme/tool#7" in r.stderr and Fake.hits.count("POST /graphql") == 3)
+Fake.faults = {"POST /graphql": [("sleep", 0.35)] * 4}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.15", "UPSTREAM_WATCH_API_BACKOFF": "0"})
+check("graphql fails non-zero when timeout retries are exhausted",
+      r.returncode == 1 and "POST /graphql:" in r.stderr and "timed out" in r.stderr
+      and "failed watches: acme/tool#7" in r.stderr and Fake.hits.count("POST /graphql") == 3)
+
+c = Case("poll-budget")
+c.add()
+for num in range(8, 13):
+    issue = dict(c.issue, number=num, html_url=f"https://github.com/acme/tool/issues/{num}")
+    Fake.routes[f"/repos/acme/tool/issues/{num}"] = issue
+    Fake.routes[f"/repos/acme/tool/issues/{num}/timeline"] = [comment(1, OP, f"opening {num}")]
+    r = c.run("add", issue["html_url"], "--project", "/workspace/demo", "--operator", OP)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr)
+c.timeline.append(comment(3, "maintainer", "recovered before outage", "MEMBER", "2026-11-21T00:00:00Z"))
+c.issue["updated_at"] = "2026-11-21T00:00:00Z"
+Fake.routes["/repos/acme/tool/issues/7"] = copy.deepcopy(c.issue)
+Fake.routes["/repos/acme/tool/issues/7/timeline"] = copy.deepcopy(c.timeline)
+Fake.faults = {
+    "/repos/acme/tool/issues/7": [("sleep", 0.35), ("sleep", 0.35)],
+    **{f"/repos/acme/tool/issues/{num}": [("sleep", 0.35)] * 4 for num in range(8, 13)},
+}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.2", "UPSTREAM_WATCH_API_BACKOFF": "0.05",
+                       "UPSTREAM_WATCH_POLL_BUDGET": "0.9"})
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
+outage_hits = sum(Fake.hits.count(f"/repos/acme/tool/issues/{num}") for num in range(8, 13))
+check("multi-watch outage stays within poll time budget and reports every failed watch",
+      r.returncode == 1 and after_first_hit < 1.5 and len(c.enqueued()) == 1
+      and "issuecomment-3" in c.enqueued()[0]["CHANGES"]
+      and outage_hits < 15
+      and "failed watches: acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
+Fake.faults = {"/repos/acme/tool/issues/7": [503, 503]}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_BACKOFF": "5.0", "UPSTREAM_WATCH_POLL_BUDGET": "0.4"})
+t7 = next(t for k, t in Fake.hit_times if k == "/repos/acme/tool/issues/7")
+t8 = next(t for k, t in Fake.hit_times if k == "/repos/acme/tool/issues/8")
+check("retry sleep is skipped when it would exceed remaining poll budget",
+      r.returncode == 1 and (t8 - t7) < 0.5 and "GET /repos/acme/tool/issues/7: HTTP 503" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/7") == 1)
+Fake.faults = {
+    "/repos/acme/tool/issues/7": [("sleep", 0.4)] * 4,
+    "/repos/acme/tool/issues/8/timeline": [("drip", 64, 16384, 0.04)] * 3,
+    **{f"/repos/acme/tool/issues/{num}": [("sleep", 0.4)] * 4 for num in range(9, 13)},
+}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.3", "UPSTREAM_WATCH_API_BACKOFF": "0.02",
+                       "UPSTREAM_WATCH_POLL_BUDGET": "1.2"})
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
+check("progressive slow response body is cut off by the poll deadline so all failed watches report",
+      r.returncode == 1 and after_first_hit < 1.8 and "timed out" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/8/timeline") == 1
+      and "failed watches: acme/tool#7, acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
+Fake.faults = {
+    "/repos/acme/tool/issues/7": [("sleep", 0.4)] * 4,
+    "/repos/acme/tool/issues/8/timeline": [("slow-headers", 25, 0.08)] * 3,
+    **{f"/repos/acme/tool/issues/{num}": [("sleep", 0.4)] * 4 for num in range(9, 13)},
+}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.3", "UPSTREAM_WATCH_API_BACKOFF": "0.02",
+                       "UPSTREAM_WATCH_POLL_BUDGET": "1.2"})
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
+check("progressive slow response headers are cut off by the poll deadline so all failed watches report",
+      r.returncode == 1 and after_first_hit < 1.8 and "timed out" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/8/timeline") == 1
+      and "failed watches: acme/tool#7, acme/tool#8, acme/tool#9, acme/tool#10, acme/tool#11, acme/tool#12" in r.stderr)
+Fake.faults = {
+    "/repos/acme/tool/issues/7/timeline": [("slow-chunked", 25, 0.08)],
+}
+r = c.run("poll", env={"UPSTREAM_WATCH_API_TIMEOUT": "0.2", "UPSTREAM_WATCH_API_RETRIES": "0",
+                       "UPSTREAM_WATCH_API_BACKOFF": "0", "UPSTREAM_WATCH_POLL_BUDGET": "0.25"})
+after_first_hit = time.monotonic() - Fake.hit_times[0][1] if Fake.hit_times else 999.0
+check("slow chunked framing is cut off at the elapsed-time deadline",
+      r.returncode == 1 and after_first_hit < 0.6 and "timed out" in r.stderr
+      and Fake.hits.count("/repos/acme/tool/issues/7/timeline") == 1)
+
+c = Case("connect-fallback-deadline")
+c.add()
+addrs = socket.getaddrinfo("localhost", server.server_port, 0, socket.SOCK_STREAM)
+if len(addrs) >= 2 and addrs[0][0] == socket.AF_INET6 and addrs[1][0] == socket.AF_INET:
+    fallback_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    fallback_srv.daemon_threads = True
+    fallback_port = fallback_srv.server_port
+    threading.Thread(target=fallback_srv.serve_forever, daemon=True).start()
+    v6_stall = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    v6_stall.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    v6_stall.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    v6_stall.bind(("::1", fallback_port))
+    v6_stall.listen(1)
+    fillers = []
+    try:
+        for _ in range(16):
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s.setblocking(False)
+            try:
+                s.connect(("::1", fallback_port))
+            except BlockingIOError:
+                pass
+            fillers.append(s)
+        time.sleep(0.05)
+        Fake.faults = {"/repos/acme/tool/issues/7": [("slow-headers", 20, 0.04)]}
+        r = c.run("poll", env={"UPSTREAM_WATCH_API": f"http://localhost:{fallback_port}",
+                               "UPSTREAM_WATCH_API_TIMEOUT": "0.2",
+                               "UPSTREAM_WATCH_API_RETRIES": "0",
+                               "UPSTREAM_WATCH_API_BACKOFF": "0",
+                               "UPSTREAM_WATCH_POLL_BUDGET": "0.22"})
+        check("attempt deadline is not consumed by TCP connect address fallback",
+              r.returncode == 1 and "timed out" in r.stderr and Fake.hits == [])
+    finally:
+        for s in fillers:
+            s.close()
+        v6_stall.close()
+        fallback_srv.shutdown()
+else:
+    check("localhost resolves dual-stack addresses for connect-fallback deadline test", False)
 
 server.shutdown()
 print(f"{checks - failures}/{checks} checks passed")

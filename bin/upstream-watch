@@ -20,15 +20,19 @@ the workspace branch after add, update or remove.
 """
 import argparse
 import base64
+import contextlib
 import datetime
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -48,6 +52,11 @@ SUMMARY_LINES = 30
 PASSING = {"success", "neutral", "skipped"}
 CHECK_FAILURES = {"failure", "cancelled", "timed_out"}
 STATUS_FAILURES = {"failure", "error"}
+API_TIMEOUT = 30.0
+API_RETRIES = 2
+API_BACKOFF = 2.0
+API_POLL_BUDGET = 480.0  # leaves margin under standard-upstream-watch's 600s timeout
+TRANSIENT_HTTP = {500, 502, 503, 504}
 
 # Timeline events that count as a change, and what to call them. Events not listed
 # (subscribed, mentioned, committed, head_ref_force_pushed and so on) are ignored: pushes
@@ -233,6 +242,7 @@ def yq_edit(expr, **values):
 # --- GitHub ----------------------------------------------------------------
 
 _token = None
+_poll_deadline = None
 
 
 def token():
@@ -254,6 +264,75 @@ def token():
     return _token
 
 
+def _budget_remaining():
+    return None if _poll_deadline is None else _poll_deadline - time.monotonic()
+
+
+class _AttemptTimeout(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def _attempt_deadline(seconds):
+    def on_alarm(_signum, _frame):
+        raise _AttemptTimeout("timed out")
+
+    def disarm():
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+    prev = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
+    try:
+        yield disarm
+    finally:
+        disarm()
+        signal.signal(signal.SIGALRM, prev)
+
+
+def _request(label, url, *, headers, parse, data=None, method=None, on_http_error=None):
+    timeout = float(env("UPSTREAM_WATCH_API_TIMEOUT", str(API_TIMEOUT)))
+    retries = max(0, int(env("UPSTREAM_WATCH_API_RETRIES", str(API_RETRIES))))
+    backoff = max(0.0, float(env("UPSTREAM_WATCH_API_BACKOFF", str(API_BACKOFF))))
+    for attempt in range(retries + 1):
+        remaining = _budget_remaining()
+        if remaining is not None and remaining <= 0:
+            raise Fail(f"{label}: poll time budget exhausted")
+        attempt_timeout = min(timeout, remaining) if remaining is not None else timeout
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with _attempt_deadline(attempt_timeout) as disarm:
+                with urllib.request.urlopen(req, timeout=attempt_timeout) as r:
+                    raw = r.read()
+                    disarm()
+                    status, resp_headers = r.status, r.headers
+            return parse(status, resp_headers, raw)
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code in TRANSIENT_HTTP and attempt < retries:
+                delay = backoff * (2 ** attempt)
+                remaining = _budget_remaining()
+                if remaining is None or remaining > delay:
+                    log(f"{label}: HTTP {e.code}; retrying in {delay:g}s ({attempt + 1}/{retries})")
+                    if delay:
+                        time.sleep(delay)
+                    continue
+            if on_http_error is not None:
+                return on_http_error(e)
+            raise Fail(f"{label}: {e}")
+        except (_AttemptTimeout, urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            if attempt < retries:
+                delay = backoff * (2 ** attempt)
+                remaining = _budget_remaining()
+                if remaining is None or remaining > delay:
+                    log(f"{label}: {e}; retrying in {delay:g}s ({attempt + 1}/{retries})")
+                    if delay:
+                        time.sleep(delay)
+                    continue
+            raise Fail(f"{label}: {e}")
+        except ValueError as e:
+            raise Fail(f"{label}: {e}")
+
+
 def api(path, etag=None):
     """GET path. Returns (status, body, etag, next path): status 304 has no body."""
     base = env("UPSTREAM_WATCH_API", "https://api.github.com")
@@ -262,17 +341,18 @@ def api(path, etag=None):
                "Authorization": f"Bearer {token()}", "X-GitHub-Api-Version": "2022-11-28"}
     if etag:
         headers["If-None-Match"] = etag
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
-            body = json.loads(r.read() or b"null")
-            nxt = re.search(r'<([^>]+)>;\s*rel="next"', r.headers.get("Link", ""))
-            return r.status, body, r.headers.get("ETag", ""), nxt.group(1) if nxt else None
-    except urllib.error.HTTPError as e:
+
+    def parse(status, resp_headers, raw):
+        body = json.loads(raw or b"null")
+        nxt = re.search(r'<([^>]+)>;\s*rel="next"', resp_headers.get("Link", ""))
+        return status, body, resp_headers.get("ETag", ""), nxt.group(1) if nxt else None
+
+    def on_http_error(e):
         if e.code == 304:
             return 304, None, etag, None
         raise HttpFail(path, e.code)
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        raise Fail(f"GET {path}: {e}")
+
+    return _request(f"GET {path}", url, headers=headers, parse=parse, on_http_error=on_http_error)
 
 
 def graphql(query, variables):
@@ -280,12 +360,8 @@ def graphql(query, variables):
     data = json.dumps({"query": query, "variables": variables}).encode()
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT, "Content-Type": "application/json",
                "Authorization": f"Bearer {token()}"}
-    try:
-        req = urllib.request.Request(base + "/graphql", data=data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=30) as r:
-            body = json.loads(r.read() or b"null") or {}
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        raise Fail(f"POST /graphql: {e}")
+    body = _request("POST /graphql", base + "/graphql", headers=headers, data=data, method="POST",
+                    parse=lambda _status, _headers, raw: json.loads(raw or b"null") or {})
     if body.get("errors"):
         raise Fail(f"POST /graphql: {body['errors'][0].get('message', body['errors'])}")
     return body.get("data") or {}
@@ -1028,21 +1104,27 @@ def poll_one(w, dry_run, orgs):
 
 
 def cmd_poll(dry_run):
+    global _poll_deadline
+    budget = max(0.0, float(env("UPSTREAM_WATCH_POLL_BUDGET", str(API_POLL_BUDGET))))
+    _poll_deadline = time.monotonic() + budget
     held = lock()
-    watches = load_watches()
-    orgs = own_orgs() if watches else set()
-    failed = []
-    for w in watches:
-        try:
-            err = poll_one(w, dry_run, orgs)
-        except Fail as e:
-            err = str(e)
-        except Exception as e:  # a bug for one watch must not stop the others
-            err = f"unexpected {e!r}"
-        if err:
-            log(f"{w['key']}: {err}")
-            failed.append(w["key"])
-    held.close()
+    try:
+        watches = load_watches()
+        orgs = own_orgs() if watches else set()
+        failed = []
+        for w in watches:
+            try:
+                err = poll_one(w, dry_run, orgs)
+            except Fail as e:
+                err = str(e)
+            except Exception as e:  # a bug for one watch must not stop the others
+                err = f"unexpected {e!r}"
+            if err:
+                log(f"{w['key']}: {err}")
+                failed.append(w["key"])
+    finally:
+        _poll_deadline = None
+        held.close()
     if failed:
         raise Fail(f"failed watches: {', '.join(failed)}")
 
