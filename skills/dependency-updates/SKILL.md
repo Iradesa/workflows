@@ -10,7 +10,7 @@ To turn this on in a workspace, or change which repositories it reviews, read [s
 
 | Role | Model | Started by | Does |
 |---|---|---|---|
-| Reviewer | `gemini-4-neon`, effort `high` (Antigravity) | The workflow | Assesses the update, reviews it, and merges it or hands it to the fixer |
+| Reviewer | `gemini-4-neon`, effort `medium` (Antigravity) | The workflow | Assesses the update, reviews it, and merges it or hands it to the fixer |
 | Reader | `claude-haiku-5-5`, through `scripts/assess.sh` | The reviewer, the fixer and the fix reviewer | Reads the untrusted material and returns findings |
 | Fixer | `gpt-6.2-sol`, effort `high` | The reviewer | Makes an update with findings mergeable, has it reviewed, and merges it |
 | Fix reviewer | `claude-sonnet-5-6`, effort `medium` | The fixer | Reviews the fixer's change |

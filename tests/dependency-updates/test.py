@@ -123,10 +123,10 @@ check("the first message names the skill and the reviewer role",
       start and "SKILL.md" in start[0]["stdin"] and "You are its reviewer" in start[0]["stdin"], start)
 check("the initial message assigns re-review of the current head",
       start and "re-review of the current head yourself" in start[0]["stdin"], start)
-check("the reviewer is neon at high effort on antigravity",
+check("the reviewer is neon at medium effort on antigravity",
       start and start[0]["args"][start[0]["args"].index("--provider") + 1] == "antigravity"
       and start[0]["args"][start[0]["args"].index("--model") + 1] == "gemini-4-neon"
-      and "thought_level=high" in start[0]["args"], start)
+      and "thought_level=medium" in start[0]["args"], start)
 op = tools(calls, "git-operator")
 check("the workflow registers the configured operator for the thread",
       op and op[0]["args"] == ["set", "someone"] and op[0]["thread"] == "thread-1"

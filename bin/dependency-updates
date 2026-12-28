@@ -46,7 +46,7 @@ SNIPPET = "50-dependency-updates.yml"
 RENOVATE = "renovate[bot]"
 BRANCH_PREFIX = "renovate/"
 GITHUB_APPS_CONFIG = "/etc/gh-vault-agent-app-token/config.yml"
-REVIEWER = ("antigravity", "gemini-4-neon", "thought_level=high")
+REVIEWER = ("antigravity", "gemini-4-neon", "thought_level=medium")
 NO_CHECKS_GRACE = 3600  # a head with no checks after this long has no CI
 THREAD_WAIT = int(os.environ.get("DEPENDENCY_UPDATES_THREAD_WAIT") or 4 * 3600)
 MERGE_WAIT = 900
