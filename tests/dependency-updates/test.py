@@ -414,6 +414,54 @@ check("settling the thread frees the slot, and keeps its head reviewed",
       and saved().get("head") == A and "thread" not in saved(), p.stdout + p.stderr)
 shutil.rmtree(os.path.join(tmp, "state"))
 
+# The thread is unsettled before the wait, then settles while a later queued run is cancelled.
+race = copy.deepcopy(BASE)
+race["prs"][REPO] = race["prs"][REPO][1:]
+race["reviews"] = []
+race["wait"] = "cancelled"
+race["settle_after_wait"] = True
+p, calls = run(["handle", REPO], race)
+check("settlement during a cancelled wait frees the slot without losing the reviewed head",
+      p.returncode == 0 and len(tools(calls, "t3-thread-start")) == 1 and not saved().get("open")
+      and saved().get("head") == A and "thread" not in saved(), p.stdout + p.stderr)
+p, calls = run(["handle", REPO], race)
+check("a later handle does not start a duplicate review after settlement",
+      p.returncode == 0 and not tools(calls, "t3-thread-start"), p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+race["settle_after_wait"] = False
+race["archive_after_wait"] = True
+p, calls = run(["handle", REPO], race)
+check("archiving during a cancelled wait frees the slot and keeps the head",
+      p.returncode == 0 and not saved().get("open") and saved().get("head") == A
+      and "thread" not in saved(), p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+race["archive_after_wait"] = False
+race["reviews_after_wait"] = BASE["reviews"]
+p, calls = run(["handle", REPO], race)
+check("a verdict during a cancelled wait frees the slot while the pull request remains open",
+      p.returncode == 0 and not saved().get("open") and saved().get("head") == A
+      and saved().get("thread") == "thread-1", p.stdout + p.stderr)
+p, calls = run(["handle", REPO], race)
+check("a later handle does not repeat a review with a verdict after cancellation",
+      p.returncode == 0 and not tools(calls, "t3-thread-start"), p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+race.pop("reviews_after_wait")
+race["pull"]["state"] = "closed"
+p, calls = run(["handle", REPO], race)
+check("a closed pull request makes a cancelled later run successful",
+      p.returncode == 0 and not saved().get("open") and saved().get("head") == A, p.stdout + p.stderr)
+
+shutil.rmtree(os.path.join(tmp, "state"))
+race["pull"]["state"] = "open"
+p, calls = run(["handle", REPO], race)
+check("a cancelled unfinished review still fails and clears its head for retry",
+      p.returncode == 1 and "ended cancelled" in p.stderr and not saved().get("open")
+      and "head" not in saved() and len(tools(calls, "t3-thread-start")) == 1, p.stdout + p.stderr)
+shutil.rmtree(os.path.join(tmp, "state"))
+
 # Provider migration: saved threads from an older provider (e.g. codex) never block the slot
 # or receive new heads; uncompleted heads are requeued onto the current reviewer provider.
 state_file = os.path.join(tmp, "state", "repos", REPO.replace("/", "__") + ".json")

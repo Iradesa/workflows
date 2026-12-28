@@ -443,7 +443,8 @@ def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
     handle run waits on it again before it picks anything, so one thread runs at a time.
     It is released when the head has a verdict on GitHub, or the pull request moved on;
     when the thread failed, uses another provider, or T3 no longer has it, so the head
-    is sent again; and when an operator settles or archives the thread. Returns whether
+    is sent again; and when an operator settles or archives the thread. After a cancelled
+    run, a fresh settlement or verdict also frees it without forgetting the head. Returns whether
     the slot is free. The first timeout for an open review fails the run. Later timeouts
     defer while keeping the slot. Other wait errors still fail."""
     entry = state[key]
@@ -502,6 +503,18 @@ def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
         outcome = error.rsplit("\n", 1)[-1]
         if re.fullmatch(rf"thread {re.escape(thread_id)} still [a-z_]+ after {timeout}s", outcome):
             return review_timed_out(state_path, state, key, f"{repo}#{key}: {outcome}")
+        if re.search(rf"^thread {re.escape(thread_id)} ended cancelled:", error, re.MULTILINE):
+            # The thread can settle, or the review finish, while the helper waits on a
+            # later run. Recheck before treating that run's failure as a failed review.
+            thread = t3_thread(thread_id)
+            if thread and (thread.get("settled") or thread.get("archived")):
+                print(f"{label} settled or archived during the wait; its slot is free")
+                release(state_path, state, key, forget_head=False, drop_thread=True)
+                return True
+            if verdict_given(repo, key, entry["head"], approvers):
+                print(f"{label} review ended during the wait; its slot is free")
+                release(state_path, state, key, forget_head=False, drop_thread=thread is None)
+                return True
         if " ended " in error:
             release(state_path, state, key, forget_head=True)
         raise Fail(f"{label} did not finish: {error or w.returncode}")

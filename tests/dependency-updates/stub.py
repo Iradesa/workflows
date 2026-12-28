@@ -62,7 +62,8 @@ if name == "gh":
         if "/commits/" in path:
             out(fx["commit_date"])
         if path.endswith("/reviews"):
-            out([fx["reviews"]])
+            out([fx.get("reviews_after_wait", fx["reviews"]) if os.path.exists(os.environ["DU_LOG"] + ".wait")
+                 else fx["reviews"]])
         if "/compare/" in path:
             out({"status": fx.get("compare_map", {}).get(path.split("/compare/")[1], fx["compare"])})
         if "/git/ref/" in path:
@@ -104,7 +105,10 @@ if name == "t3":
             sys.exit(1)
         provider = fx.get("providers", {}).get(args[2], "antigravity")
         out({"thread": {"threadId": args[2], "providerInstanceId": provider, "status": "idle",
-                        "settled": args[2] in fx.get("settled", []), "archived": False},
+                        "settled": args[2] in fx.get("settled", []) or
+                        (fx.get("settle_after_wait") and os.path.exists(os.environ["DU_LOG"] + ".wait")),
+                        "archived": fx.get("archive_after_wait", False) and
+                        os.path.exists(os.environ["DU_LOG"] + ".wait")},
              "messages": fx.get("messages", [])})
     if args[:2] == ["thread", "list"]:
         if args[args.index("--project") + 1] in fx.get("no_projects", []):
@@ -119,6 +123,7 @@ if name == "t3-thread-start":
     tid = args[args.index("--thread-id") + 1] if "--thread-id" in args else fx["thread"]
     out(f"THREAD_ID={tid}\nLINK=t3://thread/{tid}\nCREATED=true")
 if name == "t3-thread-wait":
+    counter("wait")
     result = fx.get("wait", "ok")
     if result == "ok":
         out("STATUS=completed")
@@ -127,6 +132,7 @@ if name == "t3-thread-wait":
     status = fx.get("wait_timeout_status", "waiting")
     message = {
         "ended": "ended failed: boom",
+        "cancelled": "ended cancelled:",
         "error": "t3 thread show failed 3 times in a row",
         "timeout": f"still {status} after {os.environ['T3_THREAD_WAIT_TIMEOUT']}s",
     }[result]
