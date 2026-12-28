@@ -1,0 +1,11 @@
+# Git checkouts this workspace fast-forwards when their branch is pushed, by path or
+# glob. /workflows/main and /workflows/local are always included. Each checkout's
+# repository and branch are read from the checkout: the branch it is on and the
+# remote branch that tracks. See /workflows/main/bin/workspace-checkouts.
+#
+# After editing, enqueue workspace-update-checkouts once so Trowel subscribes to any
+# new repository:
+#   dagu enqueue --config /etc/dagu/config.yml /workflows/main/sub-dags/workspace-update-checkouts.yml
+checkouts:
+  # The default branch checkout of each project repository: <project>/<repo>/main
+  - /workspace/*/*/main
