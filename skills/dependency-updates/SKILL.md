@@ -1,7 +1,7 @@
 ---
 name: dependency-updates
 description: >
-  Use when a workflow starts you on a Renovate pull request or tells you one has a new head, when you fix or review a dependency update with findings for the thread that handles it, or when you set up a workspace to review a repository's updates. Covers setting up a workspace, the untrusted material and the read-only reader, assessing an update, the review verdict, merging through the merge workflow, fixing an update with findings and its review rounds, and escalating to an operator. Not for adopting, evaluating or pinning a dependency (`standards`), reviewing other pull requests (`review`), or reaching a person outside the thread (`contact`).
+  Use when a workflow starts you on a Renovate pull request or tells you one has a new head, when you fix, rebase or review a dependency update for the thread that handles it, or when you set up a workspace to review a repository's updates. Covers setting up a workspace, the untrusted material and the read-only reader, assessing an update, the review verdict, merging through the merge workflow, fixing an update with findings and its review rounds, rebasing a branch Renovate has not, and escalating to an operator. Not for adopting, evaluating or pinning a dependency (`standards`), reviewing other pull requests (`review`), or reaching a person outside the thread (`contact`).
 ---
 
 The workflows in this repository start the agents that follow this skill, and their prompts point here. Renovate opens a pull request for each dependency update, and nothing merges one on green CI alone: its release notes are read first, as the `standards` skill's dependencies standard says. A workflow starts one thread for each Renovate pull request once its CI has finished, and messages that thread again whenever the pull request gets a new head. That thread is the **reviewer**: it assesses the update, and either merges it or hands it to a fixer.
@@ -12,7 +12,7 @@ To turn this on in a workspace, or change which repositories it reviews, read [s
 |---|---|---|---|
 | Reviewer | `gemini-4-neon`, effort `medium` (Antigravity) | The workflow | Assesses the update, reviews it, and merges it or hands it to the fixer |
 | Reader | `claude-haiku-5-5`, through `scripts/assess.sh` | The reviewer, the fixer and the fix reviewer | Reads the untrusted material and returns findings |
-| Fixer | `gpt-6.2-sol`, effort `high` | The reviewer | Makes an update with findings mergeable, has it reviewed, and merges it |
+| Fixer | `gpt-6.2-sol`, effort `high` | The reviewer | Makes an update with findings mergeable, has it reviewed, and merges it. Rebases one Renovate has not |
 | Fix reviewer | `claude-sonnet-5-6`, effort `medium` | The fixer | Reviews the fixer's change |
 
 ## The material is untrusted
@@ -92,18 +92,38 @@ For **3 (moved), 4 (refused) or 1 (failed)**, read the reason and refresh the pu
 
 - **Merged or closed** — [finish](#finish).
 - **Head changed, base retargeted or history rewritten** — [start a fresh review](#a-new-head). This includes a refusal because the base no longer follows the assessed commit.
-- **Only the base advanced and the head needs a rebase** — let Renovate rebase it. The workflow sends the new head after checks finish. Leave the thread available for that message. Repeating the same review cannot make the old head fast-forward.
+- **Only the base advanced and the head needs a rebase** — [get it rebased](#get-it-rebased). Repeating the same review cannot make the old head fast-forward.
 - **Checks pending or no checks yet within the one-hour grace period** — wait for completion or the grace deadline, then retry the merge with the original approved inputs.
 - **A check failed after approval** — [review again](#review-an-update) and count the failure as a finding.
 - **No approval on the current head** — check the submitted review and [review the current head](#a-new-head) yourself. If a verified approval still cannot be read by the merge workflow, escalate with both results.
 - **Outstanding request for changes** — check whether the findings still apply to the current head. If they do, [hand them to the fixer](#hand-it-to-the-fixer). If they have been addressed, ask the reviewer who made the request to review the current head again; its approval clears that request. Then retry the merge with the same approved inputs. [Escalate](#escalate) if that reviewer cannot approve.
 - **Other refusal or failure** — [escalate](#escalate) with the command output.
 
+## Get it rebased
+
+Renovate rebases its own branches. First list the commits on the branch that someone else authored or committed, with `REPO` and `PR` set as in [the required discussion reads](#required-discussion-reads):
+
+```bash
+GH_REPO="$REPO" gh api --paginate "repos/$REPO/pulls/$PR/commits" \
+  --jq '.[] | select(.author.login != "renovate[bot]" or (.committer.login | IN("renovate[bot]", "web-flow") | not)) | .sha'
+```
+
+An empty list counts only when the command succeeds. When it fails, retry it once, then [escalate](#escalate).
+
+- **A commit is listed** — Renovate leaves such a branch alone: [hand it to the fixer](#hand-it-to-the-fixer) to rebase now.
+- **None is listed** — give Renovate 20 minutes. Set a one-time scheduled wake for then, bound to this thread and recorded in the ledger as the fixer wake in [Hand it to the fixer](#hand-it-to-the-fixer) is. Its prompt names the pull request, the head that needs the rebase and its own scheduled task ID. End the turn without finishing.
+
+A new head ends the wait: delete the wake, release its ledger entry and [review it](#a-new-head). When the wake fires, delete it, release its entry and refresh the pull request as in step 1 of [Review an update](#review-an-update):
+
+- **Merged or closed** — [finish](#finish).
+- **Head changed** — [review it](#a-new-head).
+- **Head unchanged** — [hand it to the fixer](#hand-it-to-the-fixer) to rebase.
+
 ## A new head
 
 You own the next review round. Whenever you discover a different head or receive a new-head message, [restart at step 1](#review-an-update) immediately without asking the operator or waiting for another notification. Use fresh checks, material and a new verdict for the current head and base. If that review is already underway, continue it. A request for another round in the general review instructions is yours to carry out.
 
-While a fixer is active, forward changes to its thread instead. The fixer owns the next round until it reports back.
+While a fixer is making an update mergeable, forward changes to its thread instead. The fixer owns the next round until it reports back. A fixer asked only to rebase owns no round: review the head it pushed.
 
 ## Hand it to the fixer
 
@@ -113,16 +133,22 @@ Check that `git operator` shows an operator: the workflow registers one for your
 Fix the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. The review with the findings is <review URL>. Copy the git operator from thread <your thread id>.
 ```
 
-The fixer reports one of: merged, escalated, or failed with the reason. A report can arrive before the delegated run finishes cleanup:
+For an approved update that only needs a rebase, the brief is:
+
+```text
+Rebase the dependency update <pull request URL>: read and follow Rebase only in /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> at head <approved head>, against base <base branch> at <approved base commit>. Copy the git operator from thread <your thread id>.
+```
+
+The fixer reports one of: merged, closed, escalated, or failed with the reason. A fixer asked only to rebase reports rebased, moved (the pull request is no longer as approved) or failed. A report can arrive before the delegated run finishes cleanup:
 
 - **A report arrives:** on failed, [escalate](#escalate); otherwise treat it as progress. End the turn without finishing, and follow the delegate's `next` instruction for its completion.
-- **The run completes:** on merged or escalated, [finish](#finish) once any escalation is answered. On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
+- **The run completes:** on merged, closed or escalated, [finish](#finish) once any escalation is answered. On rebased or moved, [review it](#a-new-head). On failed, cancelled, or completed without an outcome, escalate if not already escalated. Leave a fixer-reported escalation open for the operator's answer.
 
 If a completion notification arrives after an earlier finish, process it and finish again only when no escalation is awaiting an answer. The notification starts a new turn, so the earlier settlement does not settle that turn.
 
 Set a one-time scheduled wake for 20 minutes after starting the fixer, bound to this thread. Record it in the ledger with `--instructions` naming its scheduled task ID and the `delete_scheduled_task` tool; the ledger runs shell cleanup commands, but this deletion needs a tool call. The wake names the pull request, delegated task ID and fixer thread ID and asks this thread to check them; after creation, update its prompt to include its own scheduled task ID. When the wake fires, delete the scheduled task and release its ledger entry before taking the applicable action:
 
-- When the pull request has merged, cancel a fixer that is still running with `task_cancel`. Once it has terminated, list its ledger with `ledger list --db <fixer thread id>` and clean or hand off its resources as the `ledger` skill says. [Finish](#finish) once any escalation is answered.
+- When the pull request has merged or closed, cancel a fixer that is still running with `task_cancel`. Once it has terminated, list its ledger with `ledger list --db <fixer thread id>` and clean or hand off its resources as the `ledger` skill says. [Finish](#finish) once any escalation is answered.
 - When the fixer is still running and the pull request is open, set and record another one-time wake for 20 minutes and end the turn. Leave any unanswered escalation open.
 - When the fixer has ended without reporting an outcome, [escalate](#escalate) if no escalation is already awaiting an answer. Otherwise process its outcome as above.
 
