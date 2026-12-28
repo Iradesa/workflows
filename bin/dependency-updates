@@ -17,7 +17,7 @@ Usage:
 The configuration is /workflows/local/dependency-updates.yml ($DEPENDENCY_UPDATES_CONFIG).
 Without it, every command does nothing. Its keys:
 
-  operator: <handle>              # the git operator registered for each thread
+  operator: <handle>              # the operator its threads contact when they need a decision
   repos:                          # the repositories whose updates are reviewed, each with
     owner/name: <project>         # the T3 project (a path in it, or its ID) its threads open in
   project: <project>              # optional: for a repository given no project of its own
@@ -277,7 +277,7 @@ def cmd_event(cfg):
     return 0
 
 
-def message(pr, repo, first):
+def message(pr, repo, first, operator):
     run = f"{env('DAG_NAME', 'dependency-updates')}/{env('DAG_RUN_ID', 'manual')}"
     if first:
         lead = (f"Renovate's pull request {pr['url']} ({repo}#{pr['number']}) has finished its checks "
@@ -287,20 +287,16 @@ def message(pr, repo, first):
                 f"finished. Follow the skill's section on a new head.")
     return (f"Started by Dagu run {run}. {lead}\n\n"
             f"Read and follow {SKILL}. Start any needed re-review of the current head yourself, "
-            f"without waiting for operator confirmation. This workflow registered your git operator; "
-            f"the merge command is `/workflows/main/bin/dependency-updates merge <url> <head> <base> <base-commit>`.\n")
+            f"without waiting for operator confirmation. Commit and push with plain `git`, as your agent's bot: this "
+            f"workflow registers it for your thread. The operator to contact is {operator}. The merge command is `/workflows/main/bin/dependency-updates merge <url> <head> <base> <base-commit>`.\n")
 
 
-def register_operator(thread_id, operator):
-    """Register the configured operator for the thread, as the workflow and not the agent:
-    an agent never registers a handle it reads in its prompt."""
-    e = {k: v for k, v in os.environ.items()
-         if k not in {"OPERATOR", "GIT_OPERATOR"} and not k.startswith("GIT_CONFIG")}
-    e["T3CODE_THREAD_ID"] = thread_id
-    tool = env("DEPENDENCY_UPDATES_GIT_OPERATOR", os.path.expanduser("~/.local/bin/git-operator"))
-    out = subprocess.run([tool, "set", operator], capture_output=True, text=True, env=e)
+def thread_bot(*args):
+    """Give the review thread the Git identity of its agent's bot, by this workflow's Kynes token, or `check` the token.
+    The workflow does it and not the agent, which never sees a token. It never falls back to a person."""
+    out = subprocess.run([env("DEPENDENCY_UPDATES_THREAD_BOT", "t3-thread-bot"), *args], capture_output=True, text=True)
     if out.returncode != 0:
-        raise Fail(f"git operator set for {thread_id}: {(out.stdout + out.stderr).strip()}")
+        raise Fail((out.stderr or out.stdout).strip())
 
 
 GONE = "is no longer available"  # what `t3 thread show` says of a thread T3 does not have
@@ -478,7 +474,7 @@ def wait(cfg, repo, key, state_path, state, approvers, *, requeue_repo=False):
                 enqueue(HANDLE_DAG, {"REPO": repo})
             return True
         if not registered:  # again, in case the last run failed here
-            register_operator(thread_id, cfg["operator"])
+            thread_bot(thread_id, REVIEWER[0])
             registered = True
         left = deadline - time.monotonic()
         label = f"{repo}#{key}: thread {thread_id}"
@@ -534,6 +530,7 @@ def review(cfg, repo, pr, state_path, state, approvers):
     # whose title is unique to this attempt, recorded before it is sent: when the answer
     # is lost, the next run finds the thread by that title instead of starting another.
     title = f"Renovate: {repo}#{pr['number']} at {pr['headRefOid'][:7]} ({uuid.uuid4().hex[:6]})"
+    thread_bot("check", repo.split("/")[0])  # before a thread starts that could not commit
     if not thread:  # a project T3 does not have fails here, before the slot is taken
         t3_threads_titled(cfg["repos"][repo], title)
     # A new head for a saved thread is marked as being sent, with the head before it, so a
@@ -547,7 +544,7 @@ def review(cfg, repo, pr, state_path, state, approvers):
            "--option", option, "--no-reuse-by-title", "--send-message-if-exists", "--message", "-"]
     if thread:
         cmd += ["--thread-id", thread, "--no-thread-id-fallback"]
-    out = subprocess.run(cmd, input=message(pr, repo, not thread), capture_output=True, text=True)
+    out = subprocess.run(cmd, input=message(pr, repo, not thread, cfg["operator"]), capture_output=True, text=True)
     fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
     thread_id = fields.get("THREAD_ID") or ""
     if out.returncode != 0 or not thread_id:

@@ -138,9 +138,9 @@ if name == "t3-thread-wait":
     }[result]
     print(f"thread {args[0]} {message}", file=sys.stderr)
     sys.exit(1)
-if name == "git-operator":
-    if fx.get("operator_fails"):
-        print("git operator: unknown operator", file=sys.stderr)
-        sys.exit(2)
-    out("This thread now commits as " + args[-1])
+if name == "t3-thread-bot":
+    if fx.get("bot_fails") == (args[0] == "check" and "check" or "thread"):
+        print("t3-thread-bot: no token for the workflow", file=sys.stderr)
+        sys.exit(1)
+    out("")
 sys.exit(f"stub: unknown tool {name}")

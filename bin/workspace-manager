@@ -16,7 +16,7 @@ records the commit it was given, or an operator settles or archives it. A thread
 day sends one notification.
 
 Environment, for tests: WORKSPACE_MANAGER_SKILLS (the skills copy), WORKSPACE_MANAGER_STATE,
-WORKSPACE_MANAGER_OPERATOR, WORKSPACE_MANAGER_STANDARD_DAG.
+WORKSPACE_MANAGER_STANDARD_DAG.
 """
 import fcntl
 import json
@@ -35,8 +35,6 @@ STANDARD = "standards/references/workspace.md"
 SKILL = "/workflows/main/skills/workspace-manager/references/standard.md"
 PROJECT = "/workspace"  # the workspace's own project: the job is about the workspace, not one repository
 AGENT = ("antigravity", "gemini-4-neon", "thought_level=high")
-# Until agents commit as their own GitHub App, the manager commits as this operator
-OPERATOR = env("WORKSPACE_MANAGER_OPERATOR", "boblangley")
 STALE = 24 * 3600
 GONE = "is no longer available"  # what `t3 thread show` says of a thread T3 does not have
 
@@ -106,22 +104,20 @@ def t3_threads_titled(title):
     return [t.get("threadId") or t.get("id") for t in threads if t.get("title") == title]
 
 
-def register_operator(thread_id):
-    """As the workflow, not the agent: an agent never registers a handle it reads in its prompt."""
-    e = {k: v for k, v in os.environ.items()
-         if k not in {"OPERATOR", "GIT_OPERATOR"} and not k.startswith("GIT_CONFIG")}
-    e["T3CODE_THREAD_ID"] = thread_id
-    tool = env("WORKSPACE_MANAGER_GIT_OPERATOR", os.path.expanduser("~/.local/bin/git-operator"))
-    out = subprocess.run([tool, "set", OPERATOR], capture_output=True, text=True, env=e)
+def thread_bot(*args):
+    """Give the thread the Git identity of its agent's bot, by this workflow's Kynes token, or `check` the token. The
+    workflow does it and not the agent, which never sees a token. It never falls back to a person."""
+    out = subprocess.run(["t3-thread-bot", *args], capture_output=True, text=True)
     if out.returncode != 0:
-        raise Fail(f"git operator set {OPERATOR} for {thread_id}: {(out.stdout + out.stderr).strip()}")
+        raise Fail((out.stderr or out.stdout).strip())
+    return dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
 
 
 def notify(title, message):
     subprocess.run(["notify-send", "--title", title, "--priority", "high", "--message", message])
 
 
-def message(base, target):
+def message(base, target, operator):
     run = f"{env('DAG_NAME', 'workspace-manager')}/{env('DAG_RUN_ID', 'manual')}"
     since = (f"It was last reconciled at skills commit {base}: reconcile it with the changes to the "
              f"standard since then." if base else
@@ -129,7 +125,8 @@ def message(base, target):
     return (f"Started by Dagu run {run}. You are this workspace's manager, on the job that keeps it "
             f"reconciled with the workspace standard, `{STANDARD}` in the skills copy at {skills()}. "
             f"{since} Reconcile it with skills commit {target}.\n\n"
-            f"Read and follow {SKILL}. This workflow registered your git operator. When nothing is left "
+            f"Read and follow {SKILL}. Commit and push with plain `git`, as your agent's bot: this workflow "
+            f"registers it for your thread. The operator to contact is {operator}. When nothing is left "
             f"open, run `/workflows/main/bin/workspace-manager reconciled {target}`, clean up, and settle "
             f"this thread with `t3_thread_organize` using `action: \"settle\"`.\n")
 
@@ -147,7 +144,7 @@ def thread_open(state):
             return False
         state["thread"] = found[0]
         save(state)
-        register_operator(found[0])
+        thread_bot(found[0], AGENT[0])
         print(f"adopted thread {found[0]} from a launch whose answer was lost")
     if not state.get("thread"):
         return False
@@ -162,6 +159,7 @@ def thread_open(state):
         drop_thread(state)
         save(state)
         return False
+    thread_bot(state["thread"], AGENT[0])  # again, in case the run that started it failed here
     print(f"thread {state['thread']} is still reconciling with {state['target'][:12]}")
     if time.time() - state.get("started", time.time()) > STALE and not state.get("alerted"):
         notify("Workspace manager waiting",
@@ -194,6 +192,8 @@ def standard():
             save(state)
             print(f"the standard is unchanged since {base[:12]}; recorded {target[:12]}")
             return 0
+        # Before a thread starts that could not commit. Who signed the token answers for the job, so its threads ask them
+        operator = thread_bot("check")["SIGNED_BY"]
         title = f"Workspace standard: {target[:7]} ({uuid.uuid4().hex[:6]})"
         # Recorded before the launch, so a launch whose answer is lost is found by its title
         state.update(launch=title, target=target, started=time.time())
@@ -202,14 +202,14 @@ def standard():
         out = subprocess.run(
             ["t3-thread-start", "--project", PROJECT, "--title", title, "--provider", provider,
              "--model", model, "--option", option, "--no-reuse-by-title", "--message", "-"],
-            input=message(base, target), capture_output=True, text=True)
+            input=message(base, target, operator), capture_output=True, text=True)
         fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
         if out.returncode != 0 or not fields.get("THREAD_ID"):
             raise Fail(f"t3-thread-start: {(out.stdout + out.stderr).strip() or 'printed no thread'}")
         state.pop("launch")
         state["thread"] = fields["THREAD_ID"]
         save(state)
-        register_operator(state["thread"])
+        thread_bot(state["thread"], AGENT[0])
         print(f"thread {state['thread']} reconciles with {target[:12]} {fields.get('LINK', '')}")
         return 0
 

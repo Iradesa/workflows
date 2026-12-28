@@ -5,8 +5,9 @@ Read this when a workspace should start reviewing a repository's Renovate pull r
 ## Before you list a repository
 
 - **One workspace per repository.** Nothing coordinates workspaces, so a repository listed in two gets two reviewers, and two fixers, on each update. Check the other workspaces' `dependency-updates.yml` on their `workspace/<name>` branches of workflows before you list one.
+- **Only repositories of the workspace's own organisation.** A workspace's bots commit in no other, so the handle run of another one fails.
 - **Start with a few.** Each workspace runs one review at a time, and a repository can have dozens of open updates. List a few repositories, read the first reviews, and widen once they look right.
-- **The operator is set up here.** The workflow registers the configured operator as each reviewer's git operator, so `git operator list` in this workspace must show them.
+- **The workflow has its Kynes token.** Reviewers and fixers commit as their agents' bots, by the token that an operator signed for `dagu-workflow:dependency-updates-handle`. It holds `commit-as-bot=<org>`, marked as one that may be passed on, for the workspace's own organisation (`org` in `/etc/workspace/config.yml`), and its signer is an operator of this workspace (`git operator list`). It is in the field `token` of `kv/workspace/kynes/<org>/dependency-updates-handle`, with the organisation in lower case, which this workspace's Wyrwood policy has to let it read. One token serves every workspace of the organisation. A fork signs and stores its own. Without it, a handle run fails before it starts a thread.
 - **The repository has a T3 project.** Each repository is mapped to the T3 project its reviewers open in, beside its checkout: usually the repository's own folder, such as `/workspace/<project>/<name>`. Add it as a T3 project when it is not one.
 - **Both review Apps are configured.** In `/etc/gh-vault-agent-app-token/config.yml`, `harnesses.antigravity` and `harnesses.claude` must each name a bot login listed under `apps`. Set up those identities in the workspace-ansible GitHub App map for this workspace's organisation and apply it with `ansible-sync`.
 - **The automation App can merge.** The merge workflow fast-forwards the base branch through GitHub's API, as the automation App. When the branch is protected, or a ruleset requires pull requests or reviews, the App must be allowed to bypass it, or every merge is refused (exit 4).
@@ -18,7 +19,7 @@ Read this when a workspace should start reviewing a repository's Renovate pull r
 1. **Add the settings file** with a pull request to this workspace's branch of workflows, `workspace/<name>`, checked out at `/workflows/local`, as `/workflows/local/AGENTS.md` says. The file is `dependency-updates.yml`:
 
    ```yaml
-   operator: <handle>          # the git operator registered for each reviewer
+   operator: <handle>          # whom reviewers and fixers contact when they need a decision
    repos:                      # each repository, and the T3 project its reviews open in
      <owner>/<name>: /workspace/<project>/<name>
    ```

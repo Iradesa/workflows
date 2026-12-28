@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Lets a thread that a workflow starts commit and push as its agent's bot, with the authority of the Kynes token that an
+# operator signed for the workflow.
+#
+# Usage: t3-thread-bot check [OWNER]      whether the workflow holds a token that it may pass on, and whether OWNER, whose
+#                                         repository the thread is for, is the workspace's organisation; prints the signer
+#        t3-thread-bot THREAD_ID HARNESS  give the thread its own copy, for HARNESS's bot
+#
+# HARNESS is a name under `harnesses` in the workspace's GitHub App map, such as antigravity. The bot commits in the
+# repositories of the workspace's own organisation, `org` in /etc/workspace/config.yml. A fork's workspaces have the
+# fork's organisation, bots and token. The token is in the field `token` of kv/workspace/kynes/<org>/<DAG name>, with the
+# organisation in lower case, and holds the grant commit-as-bot=<org>, marked as one that may be passed on. The agent
+# never sees a token. Running it again for a thread renews its copy, which lasts 30 days.
+#
+# Exits non-zero, and registers nothing, when any part of this is missing. It never registers a person instead.
+set -euo pipefail
+
+usage() { sed -n '/^# Usage/,/^#$/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+die() { echo "t3-thread-bot: $*" >&2; exit 1; }
+
+[ $# -eq 2 ] || { [ $# -eq 1 ] && [ "$1" = check ]; } || usage
+workflow=${DAG_NAME:?t3-thread-bot runs in a Dagu workflow, whose name says which token to use}
+config=${T3_THREAD_BOT_CONFIG:-/etc/workspace/config.yml}
+org=$(yq -r '.org // ""' "$config") && [ -n "$org" ] || die "$config names no org"
+secret=kv/workspace/kynes/${org,,}/$workflow
+if [ "$1" = check ] && [ $# -eq 2 ] && [ "${2,,}" != "${org,,}" ]; then
+  die "this workspace's bots work in repositories of $org, not of $2"
+fi
+# Dagu passes steps only a few variables, and a DAG's `env` takes this one from whoever queued the run, who may lack it
+if [ -z "${KYNES_SERVICE_URL:-}" ]; then
+  KYNES_SERVICE_URL=$(cat "${T3_THREAD_BOT_ENVIRONMENT:-/run/s6/container_environment}/KYNES_SERVICE_URL") ||
+    die "the container's environment names no KYNES_SERVICE_URL"
+  export KYNES_SERVICE_URL
+fi
+KYNES_TOKEN=$(bao kv get -field=token "$secret") || die "no token for the workflow $workflow in $secret"
+export KYNES_TOKEN
+
+says=$(kynes verify --no-offline --json) || die "the token in $secret is not valid"
+# GitHub shows an owner's name in another case than the configuration may have
+grant=$(jq -r --arg org "$org" '[.grants[] | select(.name == "commit-as-bot" and .delegable and
+  (.value | ascii_downcase) == ($org | ascii_downcase)).value][0] // empty' <<<"$says")
+[ -n "$grant" ] || die "the token in $secret holds no commit-as-bot=$org that the workflow may pass on"
+# The git shim refuses a token that somebody else signed
+signer=$(jq -r .operator <<<"$says")
+[ -r "$HOME/.config/git/operators/$signer" ] || die "the token in $secret is signed by $signer, who is no operator of this workspace"
+if [ "$1" = check ]; then
+  echo "SIGNED_BY=$signer"
+  exit
+fi
+
+thread=$1 harness=$2 apps=${T3_THREAD_BOT_APPS:-/etc/gh-vault-agent-app-token/config.yml}
+bot=$(harness=$harness yq -r '.harnesses[strenv(harness)] // ""' "$apps")
+[ -n "$bot" ] || die "$apps names no GitHub App for $harness"
+KYNES_TOKEN=$(kynes attenuate --no-offline --to "t3-thread:$thread" --keep "commit-as-bot=$grant" --ttl 30d) ||
+  die "the token in $secret could not be passed on to thread $thread"
+# Dagu's own identity is automation's. The git shim is what keeps the token, and lets a person who has taken the thread
+# over stay.
+while IFS= read -r name; do unset "$name"; done < <(compgen -e | grep -E '^(OPERATOR|GIT_.*|GH_TOKEN|GITHUB_TOKEN|GH_REPO)$')
+GH_LOGIN=$bot T3CODE_THREAD_ID=$thread "${T3_THREAD_BOT_GIT:-$HOME/.local/bin/git}" operator set --token

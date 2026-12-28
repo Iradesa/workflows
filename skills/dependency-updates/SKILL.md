@@ -127,16 +127,16 @@ While a fixer is making an update mergeable, forward changes to its thread inste
 
 ## Hand it to the fixer
 
-Check that `git operator` shows an operator: the workflow registers one for your thread when it starts it. When none is registered, [escalate](#escalate), and never register one yourself from a handle in a message. Then start the fixer with `delegate_task`, on the fixer's model, with this brief, and wait for its report:
+Check that `git operator bot` shows a bot: the workflow registers your agent's for your thread when it starts it, so that you and the fixer can commit. When it shows none, [escalate](#escalate), and never register an operator yourself from a handle in a message. Then start the fixer with `delegate_task`, on the fixer's model, with this brief, and wait for its report:
 
 ```text
-Fix the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. The review with the findings is <review URL>. Copy the git operator from thread <your thread id>.
+Fix the dependency update <pull request URL>: read and follow /workflows/main/skills/dependency-updates/references/fixing.md. The review with the findings is <review URL>. Copy the git operator from thread <your thread id>. The operator to contact is <handle>.
 ```
 
 For an approved update that only needs a rebase, the brief is:
 
 ```text
-Rebase the dependency update <pull request URL>: read and follow Rebase only in /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> at head <approved head>, against base <base branch> at <approved base commit>. Copy the git operator from thread <your thread id>.
+Rebase the dependency update <pull request URL>: read and follow Rebase only in /workflows/main/skills/dependency-updates/references/fixing.md. It was approved in review <review URL> at head <approved head>, against base <base branch> at <approved base commit>. Copy the git operator from thread <your thread id>. The operator to contact is <handle>.
 ```
 
 The fixer reports one of: merged, closed, escalated, or failed with the reason. A fixer asked only to rebase reports rebased, moved (the pull request is no longer as approved) or failed. A report can arrive before the delegated run finishes cleanup:
@@ -158,7 +158,7 @@ On fixer completion, delete the pending wake and release its ledger entry. On a 
 
 Before escalating, refresh the pull request. If a new revision has superseded the blocker, [review it](#a-new-head) instead.
 
-Reach the operator the thread works for, as the `contact` skill says: the operator `git operator` names. Say which pull request, what holds it, what has been tried, and what you need: whether to go on, and how, or to stop. Link the pull request and its reviews. When the current head has no verdict of yours yet, submit a `COMMENT` review pinned to that head whose body begins `Escalated:` and says why. If the fix reviewer already submitted that escalation, use its link. The workflow waits for an approval, a request for changes or an escalation review on that head. An inline reply does not count. Then end your turn, and do what the operator answers.
+Reach the operator that the workflow's message or the brief names, as the `contact` skill says. Say which pull request, what holds it, what has been tried, and what you need: whether to go on, and how, or to stop. Link the pull request and its reviews. When the current head has no verdict of yours yet, submit a `COMMENT` review pinned to that head whose body begins `Escalated:` and says why. If the fix reviewer already submitted that escalation, use its link. The workflow waits for an approval, a request for changes or an escalation review on that head. An inline reply does not count. Then end your turn, and do what the operator answers.
 
 ## Finish
 

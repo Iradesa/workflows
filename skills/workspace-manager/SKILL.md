@@ -14,9 +14,9 @@ The scope is _only_ the current workspace. There is no need to check or worry ab
 
 ## Every job
 
-- **The workflow registered your git operator.** Commit and push with plain `git`. Never register another handle.
+- **You commit as your agent's bot.** The workflow registers it for your thread, by the Kynes token an operator signed for it. Commit and push with plain `git`. Never register an operator.
 - **One thread at a time per job.** The workflow starts no other thread for the job while yours is open, so finish: record what the page says to record, then settle the thread with `t3_thread_organize` using `action: "settle"` (omit `threadId`).
-- **When the job calls for a report, post to the workspace's Discord forum** as the `contact` skill says: one post per run, tagged for its subject, that stands alone for a reader who has not seen this thread. Mention the operator the workflow registered when you need an answer.
+- **When the job calls for a report, post to the workspace's Discord forum** as the `contact` skill says: one post per run, tagged for its subject, that stands alone for a reader who has not seen this thread. Mention the operator your prompt names when you need an answer.
 - **Ask in that post what only a person can decide,** and end your turn. A reply wakes the thread. The workflow sends one notification when a thread has been open for a day.
 - **Put what you create in the ledger,** such as a worktree, and clean it up before you settle.
 

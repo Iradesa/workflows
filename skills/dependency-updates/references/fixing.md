@@ -14,7 +14,7 @@ Otherwise rebase the approved head on `origin/<base>`. Resolve a conflict so tha
 
 ## Fix it
 
-1. **Copy the git operator** the brief names, with `git operator set --from <thread>`. Your commits and pushes are made as that operator.
+1. **Copy the git operator** the brief names, with `git operator set --from <thread>`. The reviewer commits as its agent's bot, and this lets you commit and push as yours.
 2. **Check out the pull request's branch** in a worktree recorded in your ledger, as the `ledger` skill says.
 3. **Decide how to make it mergeable.** Use [Check the discussion](#check-the-discussion) to get the reader's account of the linked review. For each finding, change the repository's code or configuration to the dependency's new behaviour, take the migration step, or, when the update cannot be made safe, hold it at a version that can in the repository's Renovate configuration.
 4. **Make the change** on the pull request's branch with the smallest change that answers each finding, as the `executing` skill says for commits and proof. Follow [isolated validation](../SKILL.md#validate-in-isolation) for every command that executes dependency code while making or checking the fix. Run the repository's checks before pushing. If a check needed to verify the fix cannot be completed, [escalate](../SKILL.md#escalate) with the blocker and report `escalated` to the reviewer.
@@ -35,7 +35,7 @@ Each round is one review of the pull request's current head, once its checks hav
 4. **Findings:** use [Check the discussion](#check-the-discussion) to get the reader's account of the fix review. Answer each finding, push, and start the next round. If the only objection is that the reviewed revision is stale, rebase the branch if the base has advanced and start a new round immediately. This does not count toward the findings limit.
 5. **Incomplete discussion read, assessment, or required validation.** Refresh the pull request. If the head has moved, start the next review round. If it is closed or merged, report `closed` or `merged` to the reviewer and finish. If it is still open at the expected head, [escalate](../SKILL.md#escalate) with the failed command and error. Link the fix reviewer's escalation review if they posted it. Otherwise, try to post it yourself and include any posting failure in the escalation to the operator. Report `escalated` to the reviewer.
 
-Run at most 3 rounds that end with findings. When the third does, escalate: reach the operator the brief's thread works for, as the `contact` skill says, with the pull request, its reviews, and what each round changed, and ask whether to go on. Report `escalated` to the reviewer, and do what the operator answers.
+Run at most 3 rounds that end with findings. When the third does, escalate: reach the operator the brief names, as the `contact` skill says, with the pull request, its reviews, and what each round changed, and ask whether to go on. Report `escalated` to the reviewer, and do what the operator answers.
 
 When you have reported, clean up your ledger.
 

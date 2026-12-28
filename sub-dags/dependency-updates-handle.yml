@@ -1,5 +1,6 @@
 # Reviews the next ready Renovate pull request in one repository: starts or messages its
-# thread, registers the configured git operator for it, and waits for the thread's turn.
+# thread, lets it commit as its agent's bot by the Kynes token in
+# kv/workspace/kynes/<org>/dependency-updates-handle, and waits for the thread's turn.
 # bin/dependency-updates queues it from Trowel's workflow_run.completed events and the
 # daily catch-up, with REPO. See skills/dependency-updates.
 description: Start or message the review thread for a Renovate pull request

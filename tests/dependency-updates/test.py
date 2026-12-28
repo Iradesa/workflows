@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Exercises bin/dependency-updates with gh, Dagu, T3 and git-operator stubbed.
+"""Exercises bin/dependency-updates with gh, Dagu, T3 and t3-thread-bot stubbed.
 
 Usage: tests/dependency-updates/test.py
 """
@@ -48,7 +48,7 @@ BASE = {
 tmp = tempfile.mkdtemp()
 stubs = os.path.join(tmp, "bin")
 os.mkdir(stubs)
-for tool in ("gh", "dagu", "t3", "t3-thread-start", "t3-thread-wait", "git-operator", "yq"):
+for tool in ("gh", "dagu", "t3", "t3-thread-start", "t3-thread-wait", "t3-thread-bot", "yq"):
     os.symlink(os.path.join(HERE, "stub.py"), os.path.join(stubs, tool))
 config = os.path.join(tmp, "config.yml")
 with open(config, "w") as f:
@@ -75,7 +75,6 @@ def run(args, fixture, stdin="", env_extra=None, *, app_config=APP_CONFIG):
         "DU_BIN": BIN, "DEPENDENCY_UPDATES_CONFIG": config,
         "DU_APP_CONFIG": app_path, "DU_REAL_YQ": shutil.which("yq"),
         "DEPENDENCY_UPDATES_STATE": os.path.join(tmp, "state"),
-        "DEPENDENCY_UPDATES_GIT_OPERATOR": os.path.join(stubs, "git-operator"),
         "DEPENDENCY_UPDATES_POLL": "0.05",
         "DEPENDENCY_UPDATES_T3": os.path.join(stubs, "t3"), "DEPENDENCY_UPDATES_SLOT_POLL": "0.05",
         "DEPENDENCY_UPDATES_THREAD_WAIT": "1",
@@ -127,10 +126,10 @@ check("the reviewer is neon at medium effort on antigravity",
       start and start[0]["args"][start[0]["args"].index("--provider") + 1] == "antigravity"
       and start[0]["args"][start[0]["args"].index("--model") + 1] == "gemini-4-neon"
       and "thought_level=medium" in start[0]["args"], start)
-op = tools(calls, "git-operator")
-check("the workflow registers the configured operator for the thread",
-      op and op[0]["args"] == ["set", "someone"] and op[0]["thread"] == "thread-1"
-      and op[0]["operator_env"] is None and op[0]["legacy_operator_env"] is None, op)
+check("the workflow checks its token before it starts the thread, then gives the thread its agent's bot",
+      [c["args"] for c in calls if c["tool"] in ("t3-thread-bot", "t3-thread-start")]
+      == [["check", REPO.split("/")[0]], start[0]["args"], ["thread-1", "antigravity"]], calls)
+check("the first message names the operator to contact", "operator to contact is someone" in start[0]["stdin"], start)
 check("it waits for the thread", len(tools(calls, "t3-thread-wait")) == 1, calls)
 check("a new thread's title carries its head",
       start and any(a.startswith(f"Renovate: {REPO}#5 at {A[:7]} (") for a in start[0]["args"]), start)
@@ -295,9 +294,13 @@ configure(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}]\n")
 
 shutil.rmtree(os.path.join(tmp, "state"))
 broken = copy.deepcopy(BASE)
-broken["operator_fails"] = True
+broken["bot_fails"] = "check"
 p, calls = run(["handle", REPO], broken)
-check("a failed operator registration fails the run without queueing it again",
+check("a workflow without its token fails before it starts a thread or takes the slot",
+      p.returncode == 1 and "no token" in p.stderr and not tools(calls, "t3-thread-start") and saved() == {}, p.stderr)
+broken["bot_fails"] = "thread"
+p, calls = run(["handle", REPO], broken)
+check("a thread that gets no bot fails the run without queueing it again",
       p.returncode == 1 and not tools(calls, "dagu") and not tools(calls, "t3-thread-wait"), p.stderr)
 p, calls = run(["handle", REPO], broken)
 check("and the next run does not message the thread again",

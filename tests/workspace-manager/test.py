@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Exercises bin/workspace-manager against a scratch skills repository, with T3, git-operator,
+"""Exercises bin/workspace-manager against a scratch skills repository, with T3, t3-thread-bot,
 notify-send and Dagu stubbed.
 
 Usage: tests/workspace-manager/test.py
@@ -19,7 +19,7 @@ REAL_GIT = os.path.join(subprocess.check_output(["git", "--exec-path"], text=Tru
 tmp = tempfile.mkdtemp()
 stubs = os.path.join(tmp, "bin")
 os.mkdir(stubs)
-for tool in ("t3", "t3-thread-start", "git-operator", "notify-send", "dagu"):
+for tool in ("t3", "t3-thread-start", "t3-thread-bot", "notify-send", "dagu"):
     os.symlink(os.path.join(HERE, "stub.py"), os.path.join(stubs, tool))
 skills = os.path.join(tmp, "skills")
 state_dir = os.path.join(tmp, "state")
@@ -47,7 +47,6 @@ def run(args, fixture=None, env_extra=None):
     open(log_path, "w").close()
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": tmp, "WM_FIXTURE": fx_path, "WM_LOG": log_path,
            "WORKSPACE_MANAGER_SKILLS": skills, "WORKSPACE_MANAGER_STATE": state_dir,
-           "WORKSPACE_MANAGER_OPERATOR": "someone", "WORKSPACE_MANAGER_GIT_OPERATOR": os.path.join(stubs, "git-operator"),
            **(env_extra or {})}
     out = subprocess.run([BIN, *args], capture_output=True, text=True, env=env)
     calls = [json.loads(line) for line in open(log_path)]
@@ -79,7 +78,12 @@ os.makedirs(skills)
 git("init", "-q", "-b", "main")
 first = commit(STANDARD, "# Workspace")
 
-# Never reconciled: one thread reads the whole standard, and the workflow registers the operator
+# Without the workflow's token, no thread starts that could not commit
+out, calls = run(["standard"], {"new_thread": "thread-0", "threads": {}, "bot_fails": True})
+check("no token: fails before it starts a thread or records one",
+      out.returncode == 1 and "no token" in out.stderr and not starts(calls) and not state(), out.stderr)
+
+# Never reconciled: one thread reads the whole standard, and the workflow gives it its agent's bot
 out, calls = run(["standard"], env_extra={"OPERATOR": "automation", "GIT_OPERATOR": "automation"})
 s = starts(calls)
 check("never reconciled: starts one thread", out.returncode == 0 and len(s) == 1, out.stderr)
@@ -91,16 +95,22 @@ check("never reconciled: on Neon at high effort on Antigravity, in the /workspac
       and s[0]["args"][s[0]["args"].index("--model") + 1] == "gemini-4-neon"
       and "thought_level=high" in s[0]["args"]
       and s[0]["args"][s[0]["args"].index("--project") + 1] == "/workspace", s)
-reg = [c for c in calls if c["tool"] == "git-operator"]
-check("never reconciled: registers the operator for the new thread",
-      reg and reg[0]["args"] == ["set", "someone"] and reg[0]["thread"] == "thread-1"
-      and reg[0]["operator_env"] is None and reg[0]["legacy_operator_env"] is None, calls)
+check("never reconciled: checks the token before the thread starts, then gives the thread its agent's bot",
+      [c["args"] for c in calls if c["tool"] in ("t3-thread-bot", "t3-thread-start")]
+      == [["check"], s[0]["args"], ["thread-1", "antigravity"]], calls)
+check("never reconciled: names the signer of the token as the operator to contact",
+      "operator to contact is the-signer" in s[0]["stdin"], s)
 check("never reconciled: records the thread and target",
       state().get("thread") == "thread-1" and state().get("target") == first and "launch" not in state(), state())
 
 # While its thread is open, no other starts
 out, calls = run(["standard"], {"threads": {"thread-1": {}}, "new_thread": "thread-2"})
 check("open thread: starts no other", out.returncode == 0 and not starts(calls), out.stdout + out.stderr)
+check("open thread: gives it its agent's bot again, in case that failed before",
+      [c["args"] for c in calls if c["tool"] == "t3-thread-bot"] == [["thread-1", "antigravity"]], calls)
+out, calls = run(["standard"], {"threads": {"thread-1": {}}, "new_thread": "thread-2", "bot_fails": True})
+check("open thread that gets no bot: fails the run and keeps the thread",
+      out.returncode == 1 and "no token" in out.stderr and not starts(calls) and state().get("thread") == "thread-1", out.stderr)
 
 # Recording: only the commit the job was started for
 out, _ = run(["reconciled", "HEAD~0"])
@@ -152,7 +162,7 @@ check("lost launch: fails and keeps the title", out.returncode == 1 and title an
 out, calls = run(["standard"], {"list": [{"title": title, "threadId": "thread-9"}], "threads": {"thread-9": {}}})
 check("lost launch: adopts the thread by its title",
       not starts(calls) and state().get("thread") == "thread-9"
-      and any(c["tool"] == "git-operator" and c["thread"] == "thread-9" for c in calls), out.stdout + out.stderr)
+      and any(c["tool"] == "t3-thread-bot" and c["args"][0] == "thread-9" for c in calls), out.stdout + out.stderr)
 set_state({"reconciled": second, "launch": "Workspace standard: x (abcdef)", "target": third, "started": 0})
 out, calls = run(["standard"], {"list": [], "new_thread": "thread-3"})
 check("lost launch that started nothing: starts again", len(starts(calls)) == 1 and state().get("thread") == "thread-3")
