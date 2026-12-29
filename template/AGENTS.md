@@ -5,7 +5,7 @@ It stores the workflow dags, scripts, tests, and documentation (wiki) for workfl
 
 To suggest/request changes, create a worktree branch from `workspace/{{workspace}}` and submit a GitPR. Perform the standard review cycle, and then once approved merge the changes into `workspace/{{workspace}}` so it can be put into use.
 
-If a dag, script, or pattern would be useful to other workspaces, it belongs in `main` instead: follow `../main/AGENTS.md` and submit a PR against `main`.
+If a dag, script, or pattern would be useful to other workspaces, it belongs in `main` instead: follow `../main/AGENTS.md` to open a top-level thread in the workspace and T3 project that owns `workflows` so that thread makes the change and submits the PR against `main`.
 
 ```tree
 .
