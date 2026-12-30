@@ -41,10 +41,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+sys.dont_write_bytecode = True  # this folder is a checkout that is only ever pulled
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # -I leaves it out
+import broam_client  # noqa: E402
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 
@@ -101,6 +105,7 @@ class DeadlineBudget:
 
     def __init__(self, total_sec: float) -> None:
         self.total_sec = max(3.0, float(total_sec))
+        self.patience = 1.0  # how much longer than --timeout a whole start may take
         # Reserve enough budget inside Dagu's 30s default command deadline for
         # state persistence plus a slow (e.g. 8-10s) ntfy fallback publish, even
         # when command_timeout_sec is configured at 20s.
@@ -175,6 +180,7 @@ def default_state() -> dict[str, Any]:
             "last_alert_at": 0,
             "last_error": "",
         },
+        "waiting_alert_at": 0,
         "health_alerts": {},
     }
 
@@ -665,9 +671,40 @@ def build_triage_prompt(cfg: dict[str, Any], incident: dict[str, Any]) -> str:
     )
 
 
+GONE = "is no longer available"  # what `t3 thread show` says of a thread T3 does not have
+WAITS_FOR_BUDGET = 75  # t3-thread-start's exit code
+# Shorter than the ten minutes for which Broam keeps a start's place in the line
+WAITS_RETRY_SEC = 240.0
+
+
+def new_request_id() -> str:
+    return f"dagu-failure-triage/{uuid.uuid4()}"
+
+
+class WaitsForBudget(Exception):
+    """T3 Code works, and Broam has the launch wait."""
+
+
+def is_thread_over(thread_id: str, timeout: float) -> bool | None:
+    """Whether T3 Code itself says that the thread is settled, archived or gone. None when it does
+    not say, and then the thread can still be open."""
+    try:
+        out = subprocess.run(["t3", "thread", "show", thread_id, "--messages", "0", "--json"], text=True,
+                             capture_output=True, env=sanitized_t3_env(), timeout=timeout, check=False)
+        if out.returncode != 0:
+            return True if GONE in out.stdout + out.stderr else None
+        data = json.loads(out.stdout)
+        thread = data.get("thread", data)
+        return bool(thread.get("settled") or thread.get("archived") or thread.get("archivedAt")
+                    or str(thread.get("status") or "").lower() in {"archived", "deleted"})
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return None
+
+
 def launch_triage_thread(
-    cfg: dict[str, Any], incident: dict[str, Any], t3_timeout: float
+    cfg: dict[str, Any], incident: dict[str, Any], t3_timeout: float, patience: float, failed_thread: str
 ) -> tuple[bool, dict[str, Any] | str]:
+    """`failed_thread` is the open one to try its turn again in, when that goes by its ID."""
     prompt = build_triage_prompt(cfg, incident)
     per_call_timeout = max(1.0, t3_timeout)
     cmd = [
@@ -684,7 +721,15 @@ def launch_triage_thread(
         "--json",
         "--message",
         "-",
+        # In a workspace that has Broam. This command cannot wait, so a launch that has to
+        # stays queued, and `recover` asks for the same start again
+        "--workflow", "dagu-failure-triage",
+        "--work-type", "failure-triage",
+        "--request-id", str(incident.get("request_id") or incident["title"]),
+        "--wait-limit", "0",
     ]
+    if failed_thread:
+        cmd.extend(["--thread-id", failed_thread, "--no-thread-id-fallback"])
     provider = str(cfg.get("t3_provider") or "")
     model = str(cfg.get("t3_model") or "")
     if provider:
@@ -702,12 +747,14 @@ def launch_triage_thread(
             text=True,
             capture_output=True,
             env=sanitized_t3_env(),
-            timeout=per_call_timeout + 1.0,
+            timeout=per_call_timeout + patience,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return (False, str(exc))
 
+    if proc.returncode == WAITS_FOR_BUDGET:
+        raise WaitsForBudget(proc.stderr.strip().splitlines()[-1].partition("budget: ")[2])
     if proc.returncode != 0:
         return (False, proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
 
@@ -719,6 +766,7 @@ def launch_triage_thread(
     if not isinstance(result, dict) or not result.get("threadId"):
         return (False, "t3-thread-start returned no threadId")
     if str(result.get("status") or "").lower() in {"failed", "error"}:
+        incident["request_id"], incident["failed_thread_id"] = new_request_id(), str(result["threadId"])
         return (False, f"t3 thread initial turn failed (status={result.get('status')})")
     return (True, result)
 
@@ -761,6 +809,16 @@ def send_ntfy_alert(
     return (True, "")
 
 
+def pending_items(state: dict[str, Any]) -> int:
+    return sum(
+        1
+        for inc in state["incidents"].values()
+        if inc.get("state") == "pending"
+        or inc.get("pending_update")
+        or bool(inc.get("pending_child_updates"))
+    )
+
+
 def maybe_send_outage_ntfy(
     cfg: dict[str, Any],
     state: dict[str, Any],
@@ -779,13 +837,7 @@ def maybe_send_outage_ntfy(
     if last_alert > 0 and (now - last_alert) < reminder:
         return (True, "rate-limited")
 
-    pending_count = sum(
-        1
-        for inc in state["incidents"].values()
-        if inc.get("state") == "pending"
-        or inc.get("pending_update")
-        or bool(inc.get("pending_child_updates"))
-    )
+    pending_count = pending_items(state)
     ws = clean_inline(str(cfg.get("workspace") or "workspace"))
     title = f"Dagu triage fallback ({ws}): T3 unavailable"
     msg = (
@@ -795,6 +847,32 @@ def maybe_send_outage_ntfy(
     ok, err = send_ntfy_alert(cfg, title=title, message=msg, url=run_url, timeout=timeout)
     if ok:
         outage["last_alert_at"] = now
+    return (ok, err)
+
+
+def maybe_send_waiting_ntfy(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    incident: dict[str, Any],
+    *,
+    now: float,
+    timeout: float,
+) -> tuple[bool, str]:
+    """Tells people that a launch waits for its budget, as often as of an outage and apart from
+    one: T3 Code works, and its next outage still has its own alert."""
+    if now - float(state.get("waiting_alert_at") or 0) < float(cfg.get("ntfy_reminder_interval_sec", 21600)):
+        return (True, "rate-limited")
+    ws = clean_inline(str(cfg.get("workspace") or "workspace"))
+    ok, err = send_ntfy_alert(
+        cfg,
+        title=f"Dagu triage ({ws}): waits for its budget",
+        message=f"The triage thread waits for its budget: {clean_inline(incident['last_error'], 200)}. It is for DAG "
+        f"{clean_inline(incident['dag'])} in workspace {ws} ({pending_items(state)} pending incident/update item(s) queued for retry).",
+        url=str((incident.get("latest_event") or {}).get("run_url") or ""),
+        timeout=timeout,
+    )
+    if ok:
+        state["waiting_alert_at"] = now
     return (ok, err)
 
 
@@ -851,7 +929,8 @@ def attempt_launch_for_incident(
 ) -> tuple[str, str]:
     """Try to launch a triage thread for `incident`.
 
-    Returns ('launched', thread_id), ('deferred', reason), or ('t3_error', error_msg).
+    Returns ('launched', thread_id), ('deferred', reason), ('waiting', reason) while its
+    budget is closed, or ('t3_error', error_msg).
     """
     cooldown = float(cfg.get("reopen_cooldown_sec", 21600))
     last_created = float(incident.get("last_created_at") or 0)
@@ -880,6 +959,8 @@ def attempt_launch_for_incident(
     if not incident.get("title"):
         seq = int(incident.get("seq") or 0) + 1
         incident["seq"] = seq
+        # One launch, however often it is tried. The number starts again when the state is lost
+        incident["request_id"], incident["failed_thread_id"] = new_request_id(), ""
         incident["title"] = (
             f"Dagu triage [{clean_inline(incident['workspace'], 40)}]: "
             f"{clean_inline(incident['dag'], 80)} #{seq}"
@@ -891,9 +972,31 @@ def attempt_launch_for_incident(
         incident["budget_recorded"] = True
     incident["state"] = "pending"
     incident["defer_reason"] = ""
+    # Through Broam another try is another request, which finds no renamed thread by its title. This
+    # goes by whether there is a Broam now, whatever there was when the turn failed
+    failed_thread = str(incident.get("failed_thread_id") or "")
+    failed_thread = failed_thread if failed_thread and broam_client.has_broam() else ""
+    is_over: bool | None = False
+    if failed_thread:
+        is_over = is_thread_over(failed_thread, max(1.0, budget.t3_timeout() / 2.0))
+        if is_over:  # somebody is done with the thread whose turn failed, so this is a new launch
+            incident["request_id"], incident["failed_thread_id"], failed_thread = new_request_id(), "", ""
     save_state_atomic(state_file, state)
 
-    ok, res = launch_triage_thread(cfg, incident, budget.t3_timeout())
+    try:
+        ok, res = ((False, "T3 Code does not say whether the triage thread whose turn failed is still open") if is_over is None
+                   else launch_triage_thread(cfg, incident, budget.t3_timeout(), budget.patience, failed_thread))
+    except WaitsForBudget as exc:
+        if not has_active_reservation:  # nothing was created, so others may use the slot
+            state["thread_creations"].remove(now)
+            incident["budget_reserved_at"] = 0
+        incident["recovery_attempts"] = 0
+        incident["next_retry_at"] = now + WAITS_RETRY_SEC
+        incident["last_error"] = clean_inline(str(exc), 240)
+        incident["waits_for_budget"] = True
+        save_state_atomic(state_file, state)
+        return ("waiting", str(exc))
+    incident["waits_for_budget"] = False
     if not ok:
         attempts = int(incident.get("recovery_attempts") or 0) + 1
         incident["recovery_attempts"] = attempts
@@ -907,6 +1010,7 @@ def attempt_launch_for_incident(
     assert isinstance(res, dict)
     incident["state"] = "open"
     incident["thread_id"] = str(res["threadId"])
+    incident["failed_thread_id"] = ""
     incident["thread_link"] = str(res.get("link") or "")
     incident["last_created_at"] = now
     incident["last_digest_at"] = now
@@ -1297,7 +1401,9 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 return 0
 
         # If already pending under active outage backoff, avoid hammering T3 on every failure.
-        if incident.get("state") == "pending" and now < float(incident.get("next_retry_at") or 0):
+        backs_off = incident.get("state") == "pending" and now < float(incident.get("next_retry_at") or 0)
+        still_waits = backs_off and incident.get("waits_for_budget")  # and the recovery run asks again
+        if backs_off and not still_waits:
             ntfy_ok, ntfy_err = maybe_send_outage_ntfy(
                 cfg,
                 state,
@@ -1316,7 +1422,8 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
                 return 1
             return 0
 
-        outcome, detail = attempt_launch_for_incident(cfg, state, incident, state_file, now, budget)
+        outcome, detail = (("waiting", "") if still_waits
+                           else attempt_launch_for_incident(cfg, state, incident, state_file, now, budget))
         if outcome == "launched":
             if not has_any_pending_work(state):
                 state["outage"]["active"] = False
@@ -1325,6 +1432,13 @@ def cmd_handle(cfg: dict[str, Any]) -> int:
             return 0
         if outcome == "deferred":
             save_state_atomic(state_file, state)
+            return 0
+        if outcome == "waiting":
+            ntfy_ok, ntfy_err = maybe_send_waiting_ntfy(cfg, state, incident, now=now, timeout=budget.ntfy_timeout())
+            save_state_atomic(state_file, state)
+            if not ntfy_ok:
+                print(f"dagu-failure-triage: the launch waits for its budget and ntfy failed ({ntfy_err})", file=sys.stderr)
+                return 1
             return 0
 
         ntfy_ok, ntfy_err = maybe_send_outage_ntfy(
@@ -1356,6 +1470,17 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
         return 0
 
     budget = DeadlineBudget(float(cfg.get("command_timeout_sec", 20)))
+    one_launch = 0.0
+    try:
+        if broam_client.load():
+            # The DAG has two minutes. A start goes on without Broam only after it was silent
+            # for ten seconds, which `handle` cannot spare, and every launch that waits is
+            # asked for again, or it loses its place
+            budget = DeadlineBudget(100.0)
+            budget.patience = 45.0
+            one_launch = 15.0 + budget.patience + budget.fallback_reserve_sec
+    except broam_client.Misconfigured:
+        pass  # the start says so
     now = now_ts()
     rc = 0
     t3_unavailable = False
@@ -1409,9 +1534,13 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
                 for inc in state["incidents"].values()
                 if inc.get("state") == "pending"
             ]
-            pending.sort(key=lambda inc: float(inc.get("latest_event", {}).get("observed_at") or 0))
+            # Of those that wait for their budget, the one that was asked for longest ago first
+            pending.sort(key=lambda inc: (float(inc.get("next_retry_at") or 0) if inc.get("waits_for_budget") else 0.0,
+                                          float(inc.get("latest_event", {}).get("observed_at") or 0)))
 
             for inc in pending:
+                if budget.remaining() < one_launch:
+                    break  # the next run goes on
                 not_before = float(inc.get("not_before") or 0)
                 next_retry = float(inc.get("next_retry_at") or 0)
                 if now < max(not_before, next_retry):
@@ -1421,6 +1550,12 @@ def cmd_recover(cfg: dict[str, Any]) -> int:
                 if outcome == "deferred":
                     if detail == "hourly_budget":
                         break
+                    continue
+                if outcome == "waiting":
+                    ntfy_ok, ntfy_err = maybe_send_waiting_ntfy(cfg, state, inc, now=now, timeout=budget.ntfy_timeout())
+                    if not ntfy_ok:
+                        print(f"dagu-failure-triage recover: a launch waits for its budget and ntfy failed ({ntfy_err})", file=sys.stderr)
+                        rc = 1
                     continue
                 if outcome == "t3_error":
                     ev = inc.get("latest_event") or {}

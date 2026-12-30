@@ -1248,7 +1248,7 @@ target = "thread:delegated-task:command%3Amcp%3Afixture"
 threads.write_text(json.dumps({target: {"threadId": target, "title": "Existing work", "status": "completed",
                                         "project": "/other/project", "link": "fixture"}}))
 deliveries = scratch / "deliveries.jsonl"
-workflow_env = {"HOME": str(scratch / "home"), "DAGU_HOME": str(scratch / "home"),
+workflow_env = {"BROAM_HOOK_CONFIG": "/dev/null", "HOME": str(scratch / "home"), "DAGU_HOME": str(scratch / "home"),
                 "PATH": f"{scratch}/bin:{os.environ['PATH']}"}
 
 

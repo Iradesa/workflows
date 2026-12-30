@@ -78,6 +78,7 @@ def run(args, fixture, stdin="", env_extra=None, *, app_config=APP_CONFIG):
         "DEPENDENCY_UPDATES_POLL": "0.05",
         "DEPENDENCY_UPDATES_T3": os.path.join(stubs, "t3"), "DEPENDENCY_UPDATES_SLOT_POLL": "0.05",
         "DEPENDENCY_UPDATES_THREAD_WAIT": "1",
+        "BROAM_HOOK_CONFIG": "/dev/null",  # tests/broam has the cases with Broam
     }
     env.update(env_extra or {})
     p = subprocess.run([BIN, *args], input=stdin, capture_output=True, text=True, env=env)
@@ -365,6 +366,33 @@ one["start_fails"] = False
 one["t3_list"] = []
 p, calls = run(["handle", REPO], one)
 check("a launch T3 never took is sent again", p.returncode == 0 and len(tools(calls, "t3-thread-start")) == 1, p.stderr)
+# Through Broam it is the same request for the same head, which T3 Code runs once
+hook = os.path.join(tmp, "hook.yml")
+with open(hook, "w") as f:
+    f.write("broam-url: http://127.0.0.1:9\ntoken: {value: t}\n")
+
+
+def request_of(calls):
+    [call] = tools(calls, "t3-thread-start")
+    return [call["args"][call["args"].index(name) + 1] for name in ("--title", "--request-id")]
+
+
+for label, broam, same in (("through Broam, as the same request", hook, True), ("without Broam, as another", "/dev/null", False)):
+    shutil.rmtree(os.path.join(tmp, "state"))
+    asked = []
+    for one["start_fails"] in (True, True, False):
+        p, calls = run(["handle", REPO], one, env_extra={"BROAM_HOOK_CONFIG": broam})
+        asked.append(request_of(calls))
+    check(f"a launch that T3 does not show is sent again {label}",
+          p.returncode == 0 and len({tuple(a) for a in asked}) == (1 if same else 3) and "again" not in saved(), (asked, saved()))
+moved = copy.deepcopy(one)
+shutil.rmtree(os.path.join(tmp, "state"))
+p, calls = run(["handle", REPO], dict(moved, start_fails=True), env_extra={"BROAM_HOOK_CONFIG": hook})
+before = request_of(calls)
+moved["prs"][REPO][0]["headRefOid"], moved["checks"][C], moved["pull"]["head"]["sha"] = C, ["pass"], C
+moved["reviews"][0]["commit_id"] = C
+p, calls = run(["handle", REPO], moved, env_extra={"BROAM_HOOK_CONFIG": hook})
+check("another head is another request", p.returncode == 0 and request_of(calls) != before, p.stderr)
 one["t3_list"] = [{"threadId": "x", "title": "t"}]
 
 shutil.rmtree(os.path.join(tmp, "state"))
@@ -413,12 +441,21 @@ p, calls = run(["handle", REPO], newhead)
 check("a send the thread got is waited on, not sent again",
       p.returncode == 0 and not tools(calls, "t3-thread-start") and "sending" not in saved()
       and saved().get("head") == C, p.stdout + p.stderr)
+newhead["messages"] = []
+for broam, count in ((hook, 1), ("/dev/null", 3)):
+    shutil.rmtree(os.path.join(tmp, "state"))
+    run(["handle", REPO], one)
+    asked = []
+    for newhead["start_fails"] in (True, True, False):
+        p, calls = run(["handle", REPO], newhead, env_extra={"BROAM_HOOK_CONFIG": broam})
+        asked.append(request_of(calls)[1])
+    check(f"a send the thread does not show is {count} request(s)", p.returncode == 0 and len(set(asked)) == count
+          and not {"again", "request"} & set(saved()), (asked, saved()))
 shutil.rmtree(os.path.join(tmp, "state"))
 p, calls = run(["handle", REPO], one)
 newhead["start_fails"] = True
 p, calls = run(["handle", REPO], newhead)
 newhead["start_fails"] = False
-newhead["messages"] = []
 p, calls = run(["handle", REPO], newhead)
 start = tools(calls, "t3-thread-start")
 check("a send the thread did not get is sent again, to the same thread",

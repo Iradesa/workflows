@@ -7,7 +7,9 @@ description: Reconcile this workspace with the workspace standard when the stand
 
 schedule: "43 6 * * *"
 catchup_window: ""
-timeout_sec: 300
+# A week for a budget that is closed, in a workspace that has Broam. The job ends itself
+# after 300 seconds besides that.
+timeout_sec: 605100
 
 steps:
   - name: standard
