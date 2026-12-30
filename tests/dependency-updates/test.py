@@ -307,6 +307,42 @@ check("and the next run does not message the thread again",
       p.returncode == 1 and not tools(calls, "t3-thread-start"), calls)
 shutil.rmtree(os.path.join(tmp, "state"))
 
+# -- other reviewer ----------------------------------------------------------------------
+def thread(tid, day, number=5, **extra):
+    return {"threadId": tid, "title": f"Renovate: {REPO}#{number} at {A[:7]} (0000{day})",
+            "createdAt": f"2026-01-0{day}T00:00:00.000Z", "providerInstanceId": "antigravity",
+            "settled": False, **extra}
+
+
+def other_reviewer(threads, me="me", url=f"https://github.com/{REPO}/pull/5"):
+    p, calls = run(["other-reviewer", url], dict(BASE, t3_list=threads),
+                   env_extra={"T3CODE_THREAD_ID": me} if me else {})
+    return p, p.stdout.strip(), calls
+
+
+mine = thread("me", 5)
+p, out, calls = other_reviewer([mine, thread("later-old", 3), thread("first", 2)])
+check("a new reviewer defers to the oldest active one for its pull request",
+      p.returncode == 0 and out == "first", p.stdout + p.stderr)
+check("the other reviewer is looked for in the repository's project",
+      [c["args"] for c in tools(calls, "t3")] == [["thread", "list", "--project", "/workspace/example", "--json"]], calls)
+p, out, calls = other_reviewer([mine, thread("newer", 6)])
+check("the older of two reviewers does not give way", p.returncode == 0 and out == "", p.stdout + p.stderr)
+for label, extra in (("a settled", {"settled": True}), ("an archived", {"archived": True})):
+    p, out, calls = other_reviewer([mine, thread("old", 1, **extra)])
+    check(f"{label} thread does not count as a reviewer", p.returncode == 0 and out == "", p.stdout + p.stderr)
+p, out, calls = other_reviewer([mine, thread("codex", 1, providerInstanceId="codex"), thread("current", 2)])
+check("an older active reviewer counts whichever provider it runs on",
+      p.returncode == 0 and out == "codex", p.stdout + p.stderr)
+p, out, calls = other_reviewer([mine, thread("old", 1, number=52)])
+check("a reviewer of another pull request does not count", p.returncode == 0 and out == "", p.stdout + p.stderr)
+for label, me in (("is not listed", "someone-else"), ("has no ID", None)):
+    p, out, calls = other_reviewer([mine, thread("old", 1)], me=me)
+    check(f"the check fails, and names no thread, when the caller {label}",
+          p.returncode == 1 and out == "" and "not among the threads" in p.stderr, p.stdout + p.stderr)
+p, out, calls = other_reviewer([mine], url=REPO)
+check("the check needs a pull request URL", p.returncode == 1 and not calls, p.stderr)
+
 # -- the review slot --------------------------------------------------------------------
 one = copy.deepcopy(BASE)
 one["prs"][REPO] = one["prs"][REPO][1:]  # #5 at A alone
