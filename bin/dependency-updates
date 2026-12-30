@@ -141,6 +141,8 @@ def load_config():
         repos = {r: None for r in repos} if all(isinstance(r, str) for r in repos) else None
     if not isinstance(repos, dict) or not all(isinstance(r, str) and REPO_RE.match(r) for r in repos):
         raise Fail(f"{path}: repos must map each owner/name to its T3 project")
+    if len({repo.lower() for repo in repos}) != len(repos):
+        raise Fail(f"{path}: duplicate repository names differing only in case")
     for repo, project in repos.items():
         project = project or default
         if not isinstance(project, str) or not project:
@@ -272,6 +274,12 @@ def save_state(path, state):
 
 # -- Commands ----------------------------------------------------------------------------
 
+def configured_repo(cfg, name):
+    """Keep the configured spelling for queue entries, state files and review titles."""
+    if cfg is not None:
+        return next((repo for repo in cfg["repos"] if repo.lower() == name.lower()), None)
+
+
 def cmd_event(cfg):
     """Trowel's destination for workflow_run.completed: queue a handle run when the run was
     on a Renovate branch of a listed repository. Most runs are not, so this stays cheap."""
@@ -280,8 +288,10 @@ def cmd_event(cfg):
     except ValueError as e:
         raise Fail(f"event: not JSON: {e}")
     repo, branch = event.get("REPO") or "", event.get("BRANCH") or ""
-    if cfg is None or repo not in cfg["repos"] or not branch.startswith(BRANCH_PREFIX):
+    listed = configured_repo(cfg, repo)
+    if listed is None or not branch.startswith(BRANCH_PREFIX):
         return 0
+    repo = listed
     enqueue(HANDLE_DAG, {"REPO": repo})
     print(f"queued {repo}")
     return 0
@@ -610,10 +620,12 @@ def cmd_handle(cfg, repo):
     """Review the lowest-numbered ready update whose head has no review yet, then queue the
     repository again when another is ready. The handle runs share one Dagu queue, and each
     waits first on any thread still open, so one review thread runs at a time."""
-    if cfg is None or repo not in cfg["repos"]:
+    listed = configured_repo(cfg, repo)
+    if listed is None:
         print(f"{repo} is not listed; nothing to do")
         return 0
     broam_client.fail_after(HANDLE_DEADLINE, "dependency-updates handle")
+    repo = listed
     approvers = load_approvers()
     if not wait_open(cfg, approvers, current_repo=repo):
         return 0
@@ -659,8 +671,10 @@ def cmd_other_reviewer(cfg, url):
     if not m:
         raise Fail("give the pull request's URL")
     repo, number = m.group(1), m.group(2)
-    if cfg is None or repo not in cfg["repos"]:
+    listed = configured_repo(cfg, repo)
+    if listed is None:
         return 0
+    repo = listed
     project, me = cfg["repos"][repo], os.environ.get("T3CODE_THREAD_ID")
     threads = t3_threads(project)
     mine = next((t for t in threads if t["threadId"] == me), None)
@@ -681,7 +695,7 @@ def workspace():
 
 
 def snippet(cfg):
-    owners = sorted({r.split("/")[0] for r in cfg["repos"]})
+    owners = sorted({r.split("/")[0].lower().replace(".", "_dot_") for r in cfg["repos"]})
     lines = [
         "# Written by `dependency-updates trowel` (workflows repo, main, bin/dependency-updates)",
         "# from /workflows/local/dependency-updates.yml. Do not edit: the daily",
@@ -790,8 +804,10 @@ def decide(cfg, url, head, base, base_sha):
     repo, number = parse_target(url, head, base, base_sha)
     if isinstance(cfg, Fail):
         return FAILED, str(cfg)
-    if cfg is None or repo not in cfg["repos"]:
+    listed = configured_repo(cfg, repo)
+    if listed is None:
         return REFUSED, f"{repo} is not listed in this workspace's configuration"
+    repo = listed
     approvers = load_approvers()
     pr = gh_json(["api", f"repos/{repo}/pulls/{number}"], repo)
     if pr["user"]["login"] != RENOVATE:
@@ -800,7 +816,7 @@ def decide(cfg, url, head, base, base_sha):
         return REFUSED, f"it is {'merged' if pr.get('merged') else pr['state']}"
     if pr["head"]["sha"] != head:
         return MOVED, f"its head is now {pr['head']['sha']}"
-    if pr["head"]["repo"]["full_name"] != repo:
+    if pr["head"]["repo"]["full_name"].lower() != repo.lower():
         return REFUSED, "its head is on a fork"
     if pr["base"]["ref"] != base:
         return REFUSED, f"its base is {pr['base']['ref']}, and it was assessed against {base}"

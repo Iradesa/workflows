@@ -6,10 +6,12 @@ Usage: tests/dependency-updates/test.py
 import copy
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch as mock_patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -102,7 +104,27 @@ def saved(number=5, repo=REPO):
         return json.load(f).get(str(number), {})
 
 
-# -- event -------------------------------------------------------------------------------
+snippet = runpy.run_path(BIN)["snippet"]
+with mock_patch.dict(snippet.__globals__, workspace=lambda: "homelab"):
+    text = snippet({"repos": [REPO, "thelangleys/second", "Demo.Org/example"]})
+check("Trowel subscribes once per normalized owner",
+      text.count("subject: github.thelangleys.*.workflow_run.completed") == 1
+      and text.count("name: homelab-dependency-updates-thelangleys") == 1
+      and "subject: github.demo_dot_org.*.workflow_run.completed" in text
+      and text.count("subject:") == 2, text)
+
+lower_config = os.path.join(tmp, "lower.yml")
+with open(lower_config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO.lower()}]\n")
+p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/foo"}),
+               {"DEPENDENCY_UPDATES_CONFIG": lower_config})
+check("a mixed-case event queues the configured spelling",
+      p.returncode == 0 and json.loads(tools(calls, "dagu")[0]["stdin"]) == {"REPO": REPO.lower()}, calls)
+with open(lower_config, "w") as f:
+    f.write(f"project: /workspace/example\noperator: someone\nrepos: [{REPO}, {REPO.lower()}]\n")
+p, calls = run(["catch-up"], BASE, env_extra={"DEPENDENCY_UPDATES_CONFIG": lower_config})
+check("case variants cannot assign one repository twice",
+      p.returncode != 0 and "duplicate repository" in p.stderr, p.stderr)
 p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/foo"}))
 check("event queues a listed repository's Renovate branch",
       p.returncode == 0 and json.loads(tools(calls, "dagu")[0]["stdin"]) == {"REPO": REPO}, p.stderr)
@@ -115,7 +137,7 @@ p, calls = run(["event"], BASE, json.dumps({"REPO": REPO, "BRANCH": "renovate/fo
 check("event does nothing without a config", p.returncode == 0 and not calls, calls)
 
 # -- handle ------------------------------------------------------------------------------
-p, calls = run(["handle", REPO], BASE, env_extra={"OPERATOR": "automation", "GIT_OPERATOR": "automation"})
+p, calls = run(["handle", REPO.lower()], BASE, env_extra={"OPERATOR": "automation", "GIT_OPERATOR": "automation"})
 start = tools(calls, "t3-thread-start")
 check("handle reviews the lowest-numbered ready update",
       p.returncode == 0 and len(start) == 1 and any(f"{REPO}#5" in a for a in start[0]["args"]), p.stdout + p.stderr)
@@ -322,7 +344,7 @@ def other_reviewer(threads, me="me", url=f"https://github.com/{REPO}/pull/5"):
 
 
 mine = thread("me", 5)
-p, out, calls = other_reviewer([mine, thread("later-old", 3), thread("first", 2)])
+p, out, calls = other_reviewer([mine, thread("later-old", 3), thread("first", 2)], url=f"https://github.com/{REPO.lower()}/pull/5")
 check("a new reviewer defers to the oldest active one for its pull request",
       p.returncode == 0 and out == "first", p.stdout + p.stderr)
 check("the other reviewer is looked for in the repository's project",
@@ -635,8 +657,8 @@ check("catch-up queues each listed repository with an open update",
 URL = f"https://github.com/{REPO}/pull/5"
 
 
-def merge(fixture, head=A, base="main", base_sha=D, *, app_config=APP_CONFIG):
-    p, calls = run(["merge", URL, head, base, base_sha], fixture, app_config=app_config)
+def merge(fixture, head=A, base="main", base_sha=D, *, app_config=APP_CONFIG, url=URL):
+    p, calls = run(["merge", url, head, base, base_sha], fixture, app_config=app_config)
     return p.returncode, p.stdout, calls
 
 
@@ -647,6 +669,14 @@ patch = [c for c in tools(calls, "gh") if "PATCH" in c["args"]]
 check("an approved, green update merges by fast-forward",
       code == 0 and out.startswith("merged") and patch and "force=false" in patch[0]["args"]
       and patch[0]["args"][3] == f"repos/{REPO}/git/refs/heads/main", out)
+
+mixed = copy.deepcopy(ok_fx)
+mixed["pull"]["head"]["repo"]["full_name"] = REPO.lower()
+code, out, calls = merge(mixed, url=URL.lower())
+check("a case difference does not make the head a fork", code == 0 and out.startswith("merged"), out)
+mixed["pull"]["head"]["repo"]["full_name"] = "another/example"
+code, out, calls = merge(mixed)
+check("a different owner still counts as a fork", "on a fork" in out and not any("PATCH" in c["args"] for c in tools(calls, "gh")), out)
 
 foreign_review = copy.deepcopy(ok_fx)
 foreign_review["reviews"][0]["user"]["login"] = "wyrd-gemini[bot]"
