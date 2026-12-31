@@ -1,3 +1,4 @@
 operator: iradesa
 repos:
+  iradesa/.github: /workspace/Workspaces/.github
   iradesa/katelynlangley.dev: /workspace/Portfolio/katelynlangley.dev
