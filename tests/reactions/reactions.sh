@@ -20,7 +20,6 @@ export PATH="$root/tests/reactions/stubs:$root/bin:$PATH"
 # replies) is under the scratch directory; cases that set their own stay inside it too.
 real_state="${XDG_STATE_HOME:-$HOME/.local/state}"
 export XDG_STATE_HOME="$scratch/state"
-export BROAM_HOOK_CONFIG=/dev/null  # tests/broam has the cases with Broam
 touch "$scratch/started"
 export GH_WORKFLOW_RUN_INTERVAL=0
 

@@ -19,9 +19,7 @@ params:
   - CHANGES: ""  # one line per change with its kind, actor, link and sanitized details
   - COUNT: ""
 
-# An hour for the thread, by TIMEOUT_SEC below, and a week for a budget that is closed, in
-# a workspace that has Broam
-timeout_sec: 608700
+timeout_sec: 3900
 
 steps:
   - id: message
@@ -50,8 +48,6 @@ steps:
         THREAD_ID_FALLBACK: "false"
         MESSAGE_B64: ${MESSAGE_B64}
         SEND_MESSAGE_IF_EXISTS: "true"
-        WORKFLOW: upstream-watch
-        WORK_TYPE: upstream-watch
     output: THREAD
   - id: done
     depends: [thread]

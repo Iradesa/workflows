@@ -127,7 +127,7 @@ Test: `tests/fork-sync/sync.sh` dry-runs the DAG for the precondition, then runs
 Two shared commands live in `bin/` and are wrapped by matching sub-DAGs in `sub-dags/` so both normal workflows and out-of-band handlers share one implementation:
 
 - **`bin/notify-send` / `sub-dags/notify.yml`:** sends an `ntfy` alert using `NTFY_TOPIC` or an on-demand OpenBao/Wyrwood read (`kv/workspace/ntfy`, field `topic`) without printing the topic.
-- **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses a local T3 Code thread with a fixed automation banner, model options (`--option`), reuse by stored ID or exact unsettled title, post-timeout reconciliation, and stripped Git operator environment variables. A lock per title keeps concurrent callers from starting two threads. A thread has no Git operator unless `--operator` (`THREAD_OPERATOR`) names one, and `--output-schema` (`OUTPUT_SCHEMA`) asks for a result: see [Agent steps](#agent-steps). In a workspace that has [Broam](#broam), it asks for the thread's budget first and waits for it. Prints `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
+- **`bin/t3-thread-start` / `sub-dags/t3-thread-start.yml`:** starts or reuses a local T3 Code thread with a fixed automation banner, model options (`--option`), reuse by stored ID or exact unsettled title, post-timeout reconciliation, and stripped Git operator environment variables. A lock per title keeps concurrent callers from starting two threads. A thread has no Git operator unless `--operator` (`THREAD_OPERATOR`) names one, and `--output-schema` (`OUTPUT_SCHEMA`) asks for a result: see [Agent steps](#agent-steps). Prints `THREAD_ID`, `LINK`, and `CREATED` (or JSON with `--json`).
 - **`bin/t3-thread-wait` / `sub-dags/t3-thread-wait.yml`:** waits for a thread's run to end. Fails when it ended failed, interrupted, cancelled or rolled back, when it is still idle, pending, running or waiting at the timeout, or when `t3 thread show` fails three times in a row. Prints `STATUS`, `CREATED_AT` and `REPLY_FILE`, a file holding its latest message, so Dagu never trims or expands the reply. `--result` (`READ_RESULT: "true"`) also reads and checks the agent's result: see [Agent steps](#agent-steps).
 - **`bin/as-operator`:** runs a workflow step's command with its git commits and pushes made as the operator the workflow's configuration names, in place of the automation App: see [Agent steps](#agent-steps).
 
@@ -184,15 +184,6 @@ The claims are read with the workspace's `gh`, as its GitHub App. A check on wha
   run: jq . "$RESULT_FILE"
 ```
 
-## Broam
-
-[Broam](https://github.com/wyrd-company/broam) divides the weekly limits of our coding-agent subscriptions into budgets for projects and epics. In a workspace that joined it, which `~/.config/broam/hook.yml` shows, `t3-thread-start` asks it for each run. The start waits while its budget is closed and begins with the model that Broam names, among those that the caller lists. When Broam cannot be reached, it begins anyway. A repeat with the same request ID starts no second thread or turn. In a workspace without that file nothing asks, and every caller works as if Broam did not exist.
-
-- **For a caller:** pass `WORKFLOW` and the model, and list other models in `ALSO_MODELS` when they may do the work too. Give the calling DAG a `timeout_sec` that allows for the wait.
-- **For a workspace:** a person sets on Broam's budget page what each T3 Code project counts in, and no caller repeats it. `/workflows/local/broam.yml` turns on what [`bin/broam-events`](bin/broam-events) does with Broam's events: tell people of gates that change and of held resets that are worth claiming, and queue the DAG of work that Broam releases to use up what would expire. It claims no reset itself. Nothing of this is on by default.
-
-[skills/broam](skills/broam/SKILL.md) has the steps, the options, a DAG for ready work and what each message means. `tests/broam/test.py` runs the scripts against stand-ins for Broam, T3 Code and Dagu.
-
 ## Dagu failure triage
 
 `bin/dagu-failure-triage` handles `dag.run.failed` and `dag.run.partially_succeeded` events delivered by Dagu's built-in notification command channel (`dagu-failure-triage handle --config /etc/dagu/triage.json`), and drains queued incidents after T3 outages or rate-limit deferrals via `sub-dags/dagu-triage-recover.yml` (`dagu-failure-triage recover`). It runs under `/usr/bin/python3 -I` to use Debian's `python3-jinja2` and renders its thread launch prompt and follow-up messages from templates under `prompts/dagu-failure-triage/` (including the static `release-lookup-instructions.md` for `standard-release-watch`).
@@ -201,7 +192,6 @@ The claims are read with the workspace's `gh`, as its GitHub App. A check on wha
 - Deduplicates events under an exclusive file lock (`triage.lock`) with atomic state writes, coalesces parent/child failures for the same root run, resolves durable log paths from persisted Dagu status (never `EXECUTION_LOG`) inside configured log roots, and never includes raw output, params, or secrets in prompts or alerts.
 - Enforces storm control: one open thread per DAG, at most one repeat digest every 6 hours, at least 6 hours between threads for the same DAG, and at most 5 new triage threads per workspace per hour. Recovery opens a follow-up for undelivered failures when a thread settles and for new failures during its cooldown.
 - Sends newly identified release-watch lookup failures to the open thread without waiting for the repeat digest. When a later child log cannot be read, recovery batches those runs for inspection after the digest interval, even if no further failure occurs. The batch retains up to 64 runs and reports any overflow.
-- With [Broam](#broam), a launch whose budget is closed stays queued, and each recovery run asks again for every launch that waits. That is no outage: it holds up no other incident, uses none of the five threads per hour, and has an alert of its own, at most every 6 hours.
 - Falls back to a single rate-limited `ntfy` alert (at most every 6 hours) when T3 is unavailable, and excludes `dagu-triage-recover` (and any configured helpers, including child runs of excluded roots) to prevent recursion.
 
 Tests:

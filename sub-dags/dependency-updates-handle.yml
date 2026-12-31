@@ -16,10 +16,8 @@ params:
 queue: dependency-updates
 overlap_policy: all
 
-# The thread may hand the update to a fixer and wait for its review rounds, which the
-# command gives 15000 seconds. The rest is a week for a budget that is closed, in a
-# workspace that has Broam.
-timeout_sec: 619800
+# The thread may hand the update to a fixer and wait for its review rounds
+timeout_sec: 15000
 
 steps:
   - name: handle

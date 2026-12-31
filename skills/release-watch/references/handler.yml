@@ -62,7 +62,6 @@ steps:
       params:
         PROJECT: ${PROJECT}
         TITLE: "${REPO} ${TAG} fails test.yml"
-        WORKFLOW: ${DAG_NAME}  # its name in Broam, in a workspace that has it
         MESSAGE: |
           Started by Dagu run ${DAG_NAME}/${DAG_RUN_ID}.
           ${REPO} ${TAG} (${URL}) fails test.yml: ${TEST.outputs.RUN_URL}.

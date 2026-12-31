@@ -227,7 +227,6 @@ class DaguFailureTriageTest(unittest.TestCase):
         env["GH_LOGIN"] = "wyrd-automation[bot]"
         env.pop("NTFY_TOPIC", None)
         env.pop("WORKSPACE", None)
-        env["BROAM_HOOK_CONFIG"] = "/dev/null"  # tests/broam has the cases with Broam
         if extra:
             env.update(extra)
         return env

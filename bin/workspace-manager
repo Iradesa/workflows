@@ -26,10 +26,6 @@ import sys
 import time
 import uuid
 
-sys.dont_write_bytecode = True  # this folder is a checkout that is only ever pulled
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # -I leaves it out
-import broam_client  # noqa: E402
-
 
 def env(name, default):
     return os.environ.get(name) or default
@@ -40,7 +36,6 @@ SKILL = "/workflows/main/skills/workspace-manager/references/standard.md"
 PROJECT = "/workspace"  # the workspace's own project: the job is about the workspace, not one repository
 AGENT = ("antigravity", "gemini-4-neon", "thought_level=high")
 STALE = 24 * 3600
-STANDARD_DEADLINE = 300  # what the DAG's timeout was before the start could wait for a budget
 GONE = "is no longer available"  # what `t3 thread show` says of a thread T3 does not have
 
 
@@ -144,11 +139,8 @@ def thread_open(state):
         if len(found) > 1:
             raise Fail(f"{len(found)} threads titled {state['launch']!r}; settle the extra ones")
         if not found:
-            # The launch never started one: start again. Through Broam it is the same launch
-            # again, which T3 Code runs once, also when its thread comes up later
-            if not broam_client.has_broam():
-                drop_thread(state)
-                save(state)
+            drop_thread(state)  # the launch never started one: start again
+            save(state)
             return False
         state["thread"] = found[0]
         save(state)
@@ -179,7 +171,6 @@ def thread_open(state):
 
 
 def standard():
-    broam_client.fail_after(STANDARD_DEADLINE, "workspace-manager standard")
     with open(state_path() + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load()
@@ -188,8 +179,7 @@ def standard():
         out = git("rev-parse", "--verify", "main^{commit}")
         if out.returncode != 0:
             raise Fail(f"no main branch in the skills copy {skills()}: {out.stderr.strip()}")
-        again = state.get("launch")
-        target = state["target"] if again else out.stdout.strip()
+        target = out.stdout.strip()
         base = state.get("reconciled")
         if base and git("merge-base", "--is-ancestor", base, target).returncode != 0:
             log(f"reconciled commit {base[:12]} is not in main's history; reading the whole standard")
@@ -197,29 +187,26 @@ def standard():
         if base == target:
             print(f"reconciled with {target[:12]}, the current standard")
             return 0
-        if base and not again and git("diff", "--quiet", base, target, "--", STANDARD).returncode == 0:
+        if base and git("diff", "--quiet", base, target, "--", STANDARD).returncode == 0:
             state["reconciled"] = target
             save(state)
             print(f"the standard is unchanged since {base[:12]}; recorded {target[:12]}")
             return 0
         # Before a thread starts that could not commit. Who signed the token answers for the job, so its threads ask them
         operator = thread_bot("check")["SIGNED_BY"]
-        title = again or f"Workspace standard: {target[:7]} ({uuid.uuid4().hex[:6]})"
+        title = f"Workspace standard: {target[:7]} ({uuid.uuid4().hex[:6]})"
         # Recorded before the launch, so a launch whose answer is lost is found by its title
         state.update(launch=title, target=target, started=time.time())
         save(state)
         provider, model, option = AGENT
-        with broam_client.no_deadline(STANDARD_DEADLINE, "workspace-manager standard"):
-            out = subprocess.run(
-                ["t3-thread-start", "--project", PROJECT, "--title", title, "--provider", provider,
-                 "--model", model, "--option", option, "--no-reuse-by-title", "--message", "-",
-                 "--workflow", "workspace-manager", "--work-type", "workspace-manager", "--request-id", title],
-                input=message(base, target, operator), capture_output=True, text=True)
+        out = subprocess.run(
+            ["t3-thread-start", "--project", PROJECT, "--title", title, "--provider", provider,
+             "--model", model, "--option", option, "--no-reuse-by-title", "--message", "-"],
+            input=message(base, target, operator), capture_output=True, text=True)
         fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
         if out.returncode != 0 or not fields.get("THREAD_ID"):
             raise Fail(f"t3-thread-start: {(out.stdout + out.stderr).strip() or 'printed no thread'}")
         state.pop("launch")
-        state["started"] = time.time()  # after a wait for the budget
         state["thread"] = fields["THREAD_ID"]
         save(state)
         thread_bot(state["thread"], AGENT[0])
