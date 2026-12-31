@@ -1,0 +1,359 @@
+#!/usr/bin/env -S python3 -I
+"""Acts on what Broam publishes, in a workspace that turned it on. See skills/broam/SKILL.md.
+
+Usage:
+  broam-events trowel [--dry-run]  write the Trowel snippet for what is turned on, or remove it
+  broam-events check               read the configuration and say what is turned on
+  broam-events receive             Trowel: queue the workflow for an event (JSON on stdin)
+  broam-events handle              the workflow: act on the event in $EVENT_B64 (JSON in base64)
+
+The configuration is /workflows/local/broam.yml ($BROAM_WORKFLOWS_CONFIG). Each of these keys
+turns something on, and with none of them every command does nothing:
+
+  gates: [<budget>, ...]           # tell people when the gate of one of these changes, or `all`
+  resets: true                     # tell people of each held reset that is worth claiming
+  ready:                           # begin the work that Broam releases
+    workflows: {<workflow>: <dag>} # by the name that the workflow gives in its starts
+    owners: {<owner>: <dag>}       # by product or epic
+
+A <dag> is a file in /workflows/local/dags, without its suffix, or an absolute path. It is
+queued with the params LAUNCH_ID and WORKFLOW, and hands them to t3-thread-start, which begins nothing that Broam has not admitted.
+
+An event can come late, twice, and after a newer one. So a gate is read again and told only
+when it differs from what was told last, a held reset is told once for each event ID, and an
+event queues a ready item's DAG once. What was told is in ~/.local/state/broam-events, with
+a copy in Dagu's folder, which a workspace keeps when its container is rebuilt.
+
+Nothing here ever claims a held reset: that is a person's to do, at the provider.
+"""
+import base64
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True  # this folder is a checkout that is only ever pulled
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # -I leaves it out
+import broam_client  # noqa: E402
+from broam_client import env, when  # noqa: E402
+
+SNIPPET = "50-broam-events.yml"
+SUBJECTS = {"gates": "broam.gate.>", "resets": "broam.reset.due", "ready": "broam.ready.released"}
+BUDGET_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)?$")
+
+
+class Fail(Exception):
+    pass
+
+
+def tool(name, fallback):
+    """Trowel runs its command with a short PATH, so fall back to where it lives."""
+    return env("BROAM_EVENTS_" + name.upper().replace("-", "_"), shutil.which(name) or fallback)
+
+
+def load_config():
+    path, config = broam_client.workflows_config()
+    gates, resets, ready = config.get("gates") or [], config.get("resets") or False, config.get("ready") or {}
+    if gates != "all" and not (isinstance(gates, list) and all(isinstance(g, str) and BUDGET_RE.match(g) for g in gates)):
+        raise Fail(f"{path}: gates is `all` or a list of budgets, such as storefront/checkout-epic")
+    if not isinstance(resets, bool):
+        raise Fail(f"{path}: resets is true or false")
+    if not isinstance(ready, dict) or set(ready) - {"workflows", "owners"} \
+            or not all(isinstance(part or {}, dict) for part in ready.values()):
+        raise Fail(f"{path}: ready has `workflows` and `owners`, each a DAG for each name")
+    ready = {kind: dict(ready.get(kind) or {}) for kind in ("workflows", "owners")}
+    for dag in [*ready["workflows"].values(), *ready["owners"].values()]:
+        dag_file(dag)
+    return {"gates": gates, "resets": resets, "ready": ready}
+
+
+def dag_file(name):
+    folder = env("BROAM_EVENTS_DAGS", "/workflows/local/dags")
+    for path in [name] if os.path.isabs(str(name)) else [os.path.join(folder, f"{name}{end}") for end in (".yml", ".yaml")]:
+        if os.path.isfile(path):
+            return path
+    raise Fail(f"there is no DAG {name} in {folder}")
+
+
+def kinds(config):
+    """What is turned on."""
+    ready = config["ready"]
+    return [kind for kind, on in (("gates", config["gates"]), ("resets", config["resets"]),
+                                  ("ready", ready["workflows"] or ready["owners"])) if on]
+
+
+def kind_of(event):
+    kind = str(event.get("type") or "")
+    if kind.startswith("broam.gate."):
+        return "gates" if kind.removeprefix("broam.gate.") in {"opened", "narrowed", "closed", "removed"} else None
+    return {"broam.reset.due": "resets", "broam.ready.released": "ready"}.get(kind)
+
+
+def enqueue(dag, params, run_id=None):
+    """Queues a DAG. False when Dagu already has the run."""
+    cmd = [tool("dagu", "/usr/local/bin/dagu"), "enqueue", "--config", env("BROAM_EVENTS_DAGU_CONFIG", "/etc/dagu/config.yml"),
+           *(["--run-id", run_id] if run_id else []), "--params-stdin", dag]
+    out = subprocess.run(cmd, input=json.dumps(params), capture_output=True, text=True)
+    text = (out.stdout + out.stderr).strip()
+    if out.returncode != 0 and run_id and "already exists" in text:
+        return False
+    if out.returncode != 0:
+        raise Fail(f"enqueue {os.path.basename(dag)}: {text}")
+    return True
+
+
+def notify(title, message, priority="default"):
+    out = subprocess.run([tool("notify-send", "notify-send"), "--title", title, "--priority", priority, "--message", message],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        raise Fail(f"nobody was told {title!r}: {out.stderr.strip()}")
+    print(f"told: {title}")
+
+
+# -- State -------------------------------------------------------------------------------
+
+def state_dir():
+    base = env("BROAM_EVENTS_STATE", os.path.join(env("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "broam-events"))
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+def kept():
+    return broam_client.Kept(state_dir(), (".",), r"(gates|resets)\.json",
+                             is_chosen=bool(env("BROAM_EVENTS_STATE", "")))
+
+
+def told(name):
+    try:
+        with open(os.path.join(state_dir(), f"{name}.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save_told(name, value):
+    kept().write(os.path.join(state_dir(), f"{name}.json"), json.dumps(value, indent=1))
+
+
+# -- What each event does ----------------------------------------------------------------
+
+def on_reset(event, config, broam):
+    """Once for each event ID, for ever: the stream forgets an ID after a while, and Broam
+    can send one again after that."""
+    known = told("resets")
+    if event["id"] in known:
+        print(f"{event['id']}: people were told {known[event['id']]}")
+        return
+    name = event["provider"]["name"]
+    if event["expires-at"] and datetime.datetime.fromisoformat(event["expires-at"]) <= datetime.datetime.now(datetime.UTC):
+        print(f"{event['id']}: came after the reset had expired, so there is nothing to claim")
+        return
+    if event["because"] == "runs-out":
+        why = f"{name}'s limit {event['pool']} is on course to run out about {when(event['claim-by'])}."
+        until = f" The reset can be claimed until {when(event['expires-at'])}." if event["expires-at"] else ""
+    else:
+        why, until = f"The held reset is gone after {when(event['expires-at'])}.", ""
+    notify(f"{name} holds a reset that is worth claiming",
+           f"{why}{until} Claiming it is up to you, at {name}. Nothing claims it by itself.", "high")
+    known[event["id"]] = event["at"]
+    save_told("resets", known)
+
+
+def on_gate(event, config, broam):
+    """The event only says to look. Whatever differs from what people were told last is told."""
+    if broam is None:
+        raise Fail("no hook file gives Broam's address, and a gate is read before anybody is told")
+    now = {f"{gate['budget']} {gate['pool']}": gate for gate in broam.gates()}
+    known = told("gates")
+    if event["type"] == "broam.gate.removed":
+        about = f"{event['budget']} {event['pool']}"
+        if about not in now and known.pop(about, None):  # it can have come back since
+            save_told("gates", known)
+            print(f"{about}: forgotten, because its budget was removed")
+    else:
+        about = f"{event['gate']['budget']} {event['gate']['pool']}"
+    for key, gate in now.items():
+        if config["gates"] != "all" and gate["budget"] not in config["gates"]:
+            continue
+        # One that nobody was told of yet has an event of its own, which can still be on its way
+        if gate["state"] == known.get(key) or key not in known and key != about:
+            continue
+        tell_gate(gate)
+        known[key] = gate["state"]
+        save_told("gates", known)
+
+
+def tell_gate(gate):
+    reasons = "; ".join(reason["text"] for reason in gate["reasons"])
+    if gate["state"] == "open":
+        text = "Work that waited goes on by itself."
+    elif gate["state"] == "narrowed":
+        text = f"{reasons}. Automated work runs one piece at a time."
+    else:
+        opens = gate.get("reopens") or {}
+        at = f" It opens {'about ' if opens.get('about') else ''}{when(opens['at'])}." if opens.get("at") else ""
+        text = f"{reasons}.{at} Work waits, and goes on by itself then."
+    notify(f"Budget {gate['budget']} is {gate['state']} on {gate['pool']}", text)
+
+
+def on_ready(event, config, broam):
+    item, owner, workflow = event["item"], event["owner"], ""
+    if item["kind"] == "workflow":
+        if item["workspace"]["id"] != workspace_id():
+            print(f"{event['launch-id']}: a workflow of another workspace")
+            return
+        workflow = item["workflow"]
+        dag = config["ready"]["workflows"].get(workflow)
+    else:
+        dag = config["ready"]["owners"].get(owner) if item["kind"] == "owner" else None
+    if not dag:
+        print(f"{event['launch-id']}: {workflow or owner} is not listed under `ready`")
+        return
+    run_id = "broam-" + hashlib.sha256(f"{event['launch-id']}\n{event['id']}".encode()).hexdigest()[:40]
+    new = enqueue(dag_file(dag), {"LAUNCH_ID": event["launch-id"], "WORKFLOW": workflow}, run_id)
+    print(f"{event['launch-id']}: {'queued' if new else 'was queued before'} as {dag} {run_id}")
+
+
+def workspace_id():
+    # From the server's own folder: t3c would ask whichever server its caller has it use
+    path = os.path.join(env("T3CODE_HOME", os.path.expanduser("~/.t3")), "userdata", "environment-id")
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError as e:
+        raise Fail(f"{path} does not give this workspace's ID: {e.strerror}") from None
+
+
+HANDLERS = {"gates": on_gate, "resets": on_reset, "ready": on_ready}
+
+
+# -- Commands ----------------------------------------------------------------------------
+
+def read_event(text):
+    try:
+        event = json.loads(text)
+    except ValueError as e:
+        raise Fail(f"the event is not JSON: {e}") from None
+    if not isinstance(event, dict):
+        raise Fail("the event is no object")
+    return event
+
+
+def cmd_receive(config):
+    event = read_event(sys.stdin.read())
+    if kind_of(event) not in kinds(config):  # also a type that came later
+        return 0
+    enqueue(env("BROAM_EVENTS_DAG", "/workflows/main/sub-dags/broam-event.yml"),
+            {"EVENT_B64": base64.b64encode(json.dumps(event).encode()).decode()})
+    print(f"queued {event['type']} {event.get('id')}")
+    return 0
+
+
+def cmd_handle(config):
+    event = read_event(base64.b64decode(env("EVENT_B64", "")))
+    kind = kind_of(event)
+    if kind not in kinds(config):
+        print(f"{event.get('type')}: not turned on")
+        return 0
+    with open(os.path.join(state_dir(), "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        kept().sync()
+        try:
+            HANDLERS[kind](event, config, broam_client.load())
+        except (KeyError, TypeError) as e:
+            raise Fail(f"{event['type']} {event.get('id')} is not as Broam defines it: {e!r}") from None
+    return 0
+
+
+def snippet(config):
+    workspace = broam_client.read_yaml(env("BROAM_EVENTS_WORKSPACE_CONFIG", "/etc/workspace/config.yml")).get("workspace")
+    lines = [
+        "# Written by `broam-events trowel` (workflows repo, main, bin/broam-events) from",
+        "# /workflows/local/broam.yml. Do not edit: change that file and run it again.",
+        "subjects:",
+    ]
+    for kind in kinds(config):
+        lines += [
+            f"  - name: {workspace or 'workspace'}-broam-{kind}",
+            f"    subject: {SUBJECTS[kind]}",
+            "    consumer:",
+            "      deliver_policy: new",
+            "      backoff: [1m, 5m, 15m, 30m]",
+            "    destinations:",
+            "      - name: dagu",
+            "        command:",
+            "          argv:",
+            f"            - {env('BROAM_EVENTS_COMMAND', '/workflows/main/bin/broam-events')}",
+            "            - receive",
+            "          timeout: 20s",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_trowel(config, dry):
+    main = env("BROAM_EVENTS_TROWEL_CONFIG", "/etc/trowel/config.yml")
+    confd = os.path.join(os.path.dirname(main), "conf.d")
+    target = os.path.join(confd, SNIPPET)
+    if not kinds(config):
+        if os.path.exists(target):
+            if not dry:
+                os.remove(target)
+            print(f"{'would remove' if dry else 'removed'} {target}: nothing is turned on")
+        return 0
+    if set(kinds(config)) & {"gates", "ready"} and broam_client.load() is None:
+        raise Fail("gates and ready ask Broam, and no hook file gives its address: run `broam-hook setup` first")
+    text = snippet(config)
+    if os.path.exists(target) and open(target).read() == text:
+        return 0
+    # Validate the whole configuration as it would be: one bad snippet stops every relay
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copy(main, os.path.join(tmp, "config.yml"))
+        os.mkdir(os.path.join(tmp, "conf.d"))
+        for f in os.listdir(confd) if os.path.isdir(confd) else []:
+            if f.endswith((".yml", ".yaml")) and f != SNIPPET:
+                shutil.copy(os.path.join(confd, f), os.path.join(tmp, "conf.d", f))
+        with open(os.path.join(tmp, "conf.d", SNIPPET), "w") as f:
+            f.write(text)
+        out = subprocess.run([tool("trowel", "/usr/local/bin/trowel"), "-config", os.path.join(tmp, "config.yml"), "-validate"],
+                             capture_output=True, text=True)
+        if out.returncode != 0:
+            raise Fail(f"the Trowel snippet does not validate, live one kept: {(out.stdout + out.stderr).strip()}")
+    if dry:
+        print(text, end="")
+        return 0
+    fd, tmp = tempfile.mkstemp(dir=confd, prefix=".broam-events.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+    print(f"wrote {target}")
+    return 0
+
+
+def main(argv):
+    try:
+        if argv in (["trowel"], ["trowel", "--dry-run"]):
+            return cmd_trowel(load_config(), len(argv) == 2)
+        if argv == ["check"]:
+            print(f"turned on: {', '.join(kinds(load_config())) or 'nothing'}")
+            return 0
+        if argv == ["receive"]:
+            return cmd_receive(load_config())
+        if argv == ["handle"]:
+            return cmd_handle(load_config())
+        print(__doc__, file=sys.stderr)
+        return 2
+    except (Fail, OSError, subprocess.TimeoutExpired, broam_client.Misconfigured,
+            broam_client.Silent, broam_client.Refused) as e:
+        print(f"broam-events: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

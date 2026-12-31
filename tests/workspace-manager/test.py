@@ -46,6 +46,7 @@ def run(args, fixture=None, env_extra=None):
         json.dump(fixture or {"new_thread": "thread-1", "threads": {}}, f)
     open(log_path, "w").close()
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": tmp, "WM_FIXTURE": fx_path, "WM_LOG": log_path,
+           "BROAM_HOOK_CONFIG": "/dev/null",  # tests/broam has the cases with Broam
            "WORKSPACE_MANAGER_SKILLS": skills, "WORKSPACE_MANAGER_STATE": state_dir,
            **(env_extra or {})}
     out = subprocess.run([BIN, *args], capture_output=True, text=True, env=env)
@@ -166,6 +167,17 @@ check("lost launch: adopts the thread by its title",
 set_state({"reconciled": second, "launch": "Workspace standard: x (abcdef)", "target": third, "started": 0})
 out, calls = run(["standard"], {"list": [], "new_thread": "thread-3"})
 check("lost launch that started nothing: starts again", len(starts(calls)) == 1 and state().get("thread") == "thread-3")
+# Through Broam it is the same request for the same commit, which T3 Code runs once
+with open(os.path.join(tmp, "hook.yml"), "w") as f:
+    f.write("broam-url: http://127.0.0.1:9\ntoken: {value: t}\n")
+through_broam = {"BROAM_HOOK_CONFIG": os.path.join(tmp, "hook.yml")}
+set_state({"reconciled": first, "launch": "Workspace standard: x (abcdef)", "target": second, "started": 0})
+for fails in (True, False):
+    out, calls = run(["standard"], {"new_thread": "thread-3", "threads": {}, "list": [], "start_fails": fails}, through_broam)
+    s = starts(calls)
+    check("lost launch through Broam: asks again for the same", len(s) == 1 and second in s[0]["stdin"]
+          and [s[0]["args"][s[0]["args"].index(n) + 1] for n in ("--title", "--request-id")] == ["Workspace standard: x (abcdef)"] * 2, s or out.stderr)
+check("lost launch through Broam: records its thread", state().get("thread") == "thread-3" and "launch" not in state(), state())
 set_state({"reconciled": second, "launch": "t", "target": third, "started": 0})
 out, calls = run(["standard"], {"list": [{"title": "t", "id": "a"}, {"title": "t", "id": "b"}]})
 check("lost launch with two threads: fails", out.returncode == 1 and not starts(calls), out.stderr)

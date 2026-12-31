@@ -42,6 +42,10 @@ import tempfile
 import time
 import uuid
 
+sys.dont_write_bytecode = True  # this folder is a checkout that is only ever pulled
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # -I leaves it out
+import broam_client  # noqa: E402
+
 SKILL = "/workflows/main/skills/dependency-updates/SKILL.md"
 HANDLE_DAG = "/workflows/main/sub-dags/dependency-updates-handle.yml"
 MERGE_DAG = "/workflows/main/sub-dags/dependency-updates-merge.yml"
@@ -50,6 +54,9 @@ RENOVATE = "renovate[bot]"
 BRANCH_PREFIX = "renovate/"
 GITHUB_APPS_CONFIG = "/etc/gh-vault-agent-app-token/config.yml"
 REVIEWER = ("antigravity", "gemini-4-neon", "thought_level=medium")
+# What the DAG's timeout was before a review could wait for a budget. The DAG allows a week
+# more, and a run that asks Broam for nothing still ends after this
+HANDLE_DEADLINE = 15000
 NO_CHECKS_GRACE = 3600  # a head with no checks after this long has no CI
 THREAD_WAIT = int(os.environ.get("DEPENDENCY_UPDATES_THREAD_WAIT") or 4 * 3600)
 MERGE_WAIT = 900
@@ -394,13 +401,22 @@ def reconcile_send(repo, key, state_path, state):
     if got:
         entry.pop("sending")
         entry.pop("prev_head", None)
+        entry.pop("request", None)
         save_state(state_path, state)
         return True
     log(f"{repo}#{key}: thread {entry['thread']} did not get head {entry['sending'][:12]}; it is sent again")
     prev = entry.get("prev_head")
-    state[key] = {"thread": entry["thread"], "open": False, "repo": repo, **({"head": prev} if prev else {})}
+    state[key] = {"thread": entry["thread"], "open": False, "repo": repo, **({"head": prev} if prev else {}),
+                  **same_request(entry.get("request"), entry["sending"], entry["thread"])}
     save_state(state_path, state)
     return False
+
+
+def same_request(request, head, thread=None):
+    """What the state keeps of a start whose answer was lost and that T3 does not show. Through
+    Broam it is sent again as the same request, which T3 Code runs once, also when the first
+    one comes up later."""
+    return {"again": {"request": request, "head": head, "thread": thread}} if request and broam_client.has_broam() else {}
 
 
 def thread_provider(thread):
@@ -434,6 +450,7 @@ def reconcile_launch(cfg, repo, key, state_path, state):
         raise Fail(f"{repo}#{key}: {len(found)} threads are titled {entry['launch']!r}; settle the extra ones")
     if not found:  # T3 never took it
         log(f"{repo}#{key}: no thread from the launch {entry['launch']!r}; it is sent again")
+        entry.update(same_request(entry["launch"], entry["head"]))
         release(state_path, state, key, forget_head=True)
         return
     entry["thread"] = found[0]
@@ -547,21 +564,26 @@ def review(cfg, repo, pr, state_path, state, approvers):
     # whose title is unique to this attempt, recorded before it is sent: when the answer
     # is lost, the next run finds the thread by that title instead of starting another.
     title = f"Renovate: {repo}#{pr['number']} at {pr['headRefOid'][:7]} ({uuid.uuid4().hex[:6]})"
+    again = saved.get("again") or {}
+    if (again.get("head"), again.get("thread")) == (pr["headRefOid"], thread):
+        title = again["request"]
     thread_bot("check", repo.split("/")[0])  # before a thread starts that could not commit
     if not thread:  # a project T3 does not have fails here, before the slot is taken
         t3_threads_titled(cfg["repos"][repo], title)
     # A new head for a saved thread is marked as being sent, with the head before it, so a
     # send whose answer is lost is checked against the thread and not taken as delivered
-    sent = {"thread": thread, "sending": pr["headRefOid"], **({"prev_head": saved["head"]} if saved.get("head") else {})}
+    sent = {"thread": thread, "sending": pr["headRefOid"], "request": title, **({"prev_head": saved["head"]} if saved.get("head") else {})}
     state[key] = {"head": pr["headRefOid"], "open": True, "repo": repo,
                   **(sent if thread else {"launch": title, "project": cfg["repos"][repo]})}
     save_state(state_path, state)
     cmd = [env("DEPENDENCY_UPDATES_T3_START", "t3-thread-start"), "--project", cfg["repos"][repo],
            "--title", title, "--provider", provider, "--model", model,
-           "--option", option, "--no-reuse-by-title", "--send-message-if-exists", "--message", "-"]
+           "--option", option, "--no-reuse-by-title", "--send-message-if-exists", "--message", "-",
+           "--workflow", "dependency-updates", "--work-type", "dependency-updates", "--request-id", title]
     if thread:
         cmd += ["--thread-id", thread, "--no-thread-id-fallback"]
-    out = subprocess.run(cmd, input=message(pr, repo, not thread, cfg["operator"]), capture_output=True, text=True)
+    with broam_client.no_deadline(HANDLE_DEADLINE, "dependency-updates handle"):
+        out = subprocess.run(cmd, input=message(pr, repo, not thread, cfg["operator"]), capture_output=True, text=True)
     fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
     thread_id = fields.get("THREAD_ID") or ""
     if out.returncode != 0 or not thread_id:
@@ -571,6 +593,7 @@ def review(cfg, repo, pr, state_path, state, approvers):
     state[key].pop("launch", None)
     state[key].pop("sending", None)
     state[key].pop("prev_head", None)
+    state[key].pop("request", None)
     state[key]["thread"] = thread_id
     save_state(state_path, state)
     print(f"{repo}#{pr['number']} at {pr['headRefOid'][:12]}: thread {thread_id} {fields.get('LINK', '')}")
@@ -601,6 +624,7 @@ def cmd_handle(cfg, repo):
     if listed is None:
         print(f"{repo} is not listed; nothing to do")
         return 0
+    broam_client.fail_after(HANDLE_DEADLINE, "dependency-updates handle")
     repo = listed
     approvers = load_approvers()
     if not wait_open(cfg, approvers, current_repo=repo):

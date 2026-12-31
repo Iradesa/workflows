@@ -20,6 +20,7 @@ export PATH="$root/tests/reactions/stubs:$root/bin:$PATH"
 # replies) is under the scratch directory; cases that set their own stay inside it too.
 real_state="${XDG_STATE_HOME:-$HOME/.local/state}"
 export XDG_STATE_HOME="$scratch/state"
+export BROAM_HOOK_CONFIG=/dev/null  # tests/broam has the cases with Broam
 touch "$scratch/started"
 export GH_WORKFLOW_RUN_INTERVAL=0
 
@@ -143,6 +144,7 @@ cat >"$STUB_STATE/base.yml" <<EOT
 env:
   - STUB_STATE: $STUB_STATE
   - XDG_STATE_HOME: $STUB_STATE/xdg
+  - BROAM_HOOK_CONFIG: /dev/null
   - STUB_T3_REPLY_FILE: $STUB_STATE/reply
   - PATH: $PATH
 EOT
@@ -360,6 +362,26 @@ as_dagu t3-thread-start --project /p --title "same" --operator tester --message 
 run as_dagu t3-thread-start --project /p --title same --operator tester --send-message-if-exists --message "Again."
 check "naming the same operator reuses the thread" is "$rc" 0
 check "and sends to it" logged events.log "send thread-0"
+
+# The registration outlives a rebuild of the container, so the record has to as well. As in a
+# workspace, no XDG_STATE_HOME: Dagu's folder and the shim's are kept, and nothing else.
+for before in kept from-before-it-was-kept; do
+    new_case "t3-start-reuse-after-rebuild-$before"
+    home="$STUB_STATE/home"; mkdir "$home"; cp -r "$op_home/." "$home"
+    at_home() { as_dagu env -u XDG_STATE_HOME HOME="$home" "$@"; }
+    at_home t3-thread-start --project /p --title "same" --operator tester --message "First." >/dev/null
+    state="$home/.local/state" dagu="$home/.local/share/dagu"
+    if [ "$before" = kept ]; then
+        find "$state" -mindepth 1 -maxdepth 1 ! -name git-operators -exec rm -r {} +
+    else
+        rm -r "$dagu" "$state/t3-thread-start/copied"
+    fi
+    run at_home t3-thread-start --project /p --title same --send-message-if-exists --message "Again."
+    check "a call that names no operator fails" is "$rc" 1
+    check "and says why" logged stderr "was registered for tester by a workflow"
+    check "with nothing sent" bash -c '! grep -q "^send" "$1/events.log"' _ "$STUB_STATE"
+    check "and the record is in the folder that is kept" is "$(find "$dagu/t3-thread-start/operators" -type f | wc -l)" 1
+done
 
 new_case t3-start-reuse-manual
 as_dagu t3-thread-start --project /p --title "same" --message "First." >/dev/null
@@ -777,6 +799,7 @@ env:
   - STUB_STATE: $STUB_STATE
   - HOME: $op_home
   - XDG_STATE_HOME: $STUB_STATE/xdg
+  - BROAM_HOOK_CONFIG: /dev/null
   - T3_THREAD_START_GIT_OPERATOR: $scratch/git-operator
   - STUB_T3_REPLY_FILE: $STUB_STATE/reply
   - STUB_T3_EXEC_SLEEP: "${STUB_T3_EXEC_SLEEP:-}"

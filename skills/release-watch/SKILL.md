@@ -14,7 +14,7 @@ A workspace lists the repositories it cares about in `/workflows/local/release-w
 | `release-watch-route` | `sub-dags/` | Routes one `release.published` webhook to webhook-sourced watches |
 | `release-watch` | `bin/` | Both of the above, plus `check`, `replay`, `newer`, `run-id` and `--dry-run` |
 | `gh-workflow-run` | `sub-dags/`, `bin/` | Dispatches a GitHub workflow and waits; outputs `CONCLUSION`, `RUN_URL` |
-| `t3-thread-start` | `sub-dags/`, `bin/` | Shared with Dagu failure triage: starts a thread in a local project, or reuses the open one with the same title; registers `THREAD_OPERATOR` for it when given; outputs `THREAD_ID`, `LINK`, `CREATED` |
+| `t3-thread-start` | `sub-dags/`, `bin/` | Shared with Dagu failure triage: starts a thread in a local project, or reuses the open one with the same title; registers `THREAD_OPERATOR` for it when given; asks for its budget in a workspace that has Broam ([skills/broam](../broam/SKILL.md)); outputs `THREAD_ID`, `LINK`, `CREATED` |
 | `t3-thread-wait` | `sub-dags/`, `bin/` | Waits for a thread's run to end; fails if it ended failed, interrupted, cancelled or rolled back, or is still going at `TIMEOUT_SEC` [3600]; outputs `STATUS`, `CREATED_AT`, `REPLY_FILE` (the thread's latest message); with `READ_RESULT: "true"`, also checks the agent's `RESULT:` line and outputs `RESULT_FILE` |
 | `artifact-wait` | `sub-dags/`, `bin/` | Waits for `oci:`, `npm:` or `asset:` to exist |
 | `notify` | `sub-dags/`, `bin/notify-send` | Shared with Dagu failure triage: sends to the workspace's ntfy topic |

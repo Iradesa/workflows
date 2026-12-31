@@ -68,6 +68,9 @@ env:
   - HOST_PATH: \${PATH}
   - PATH: "$tmp/stubs:$root/bin:\${HOST_PATH}"
   - STUB_STATE: "$tmp/stub-state"
+  # Or t3-thread-start writes to the workspace's own state, and asks the workspace's own Broam
+  - XDG_STATE_HOME: "$tmp/state"
+  - BROAM_HOOK_CONFIG: /dev/null
   - NTFY_TOPIC: "fixture-topic"
 YAML
 
@@ -105,6 +108,7 @@ cat >"$tmp/hook.sh" <<SH
 set -euo pipefail
 export PATH="$tmp/stubs:$root/bin:\$PATH"
 export STUB_STATE="$tmp/stub-state"
+export XDG_STATE_HOME="$tmp/state" BROAM_HOOK_CONFIG=/dev/null
 export NTFY_TOPIC="fixture-topic"
 exec "$root/bin/dagu-failure-triage" handle --config "$tmp/triage.json"
 SH

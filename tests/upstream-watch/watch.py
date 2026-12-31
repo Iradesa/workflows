@@ -1240,7 +1240,7 @@ stub = scratch / "bin" / "t3"
 shutil.copyfile(Path(__file__).with_name("stub-t3.py"), stub)
 stub.chmod(0o755)
 (scratch / "bin" / "notify-send").symlink_to("/usr/bin/true")
-(scratch / "base.yml").write_text(f"env:\n  - XDG_STATE_HOME: {scratch}/state-home\n  - OPERATOR: automation\n")
+(scratch / "base.yml").write_text(f"env:\n  - XDG_STATE_HOME: {scratch}/state-home\n  - BROAM_HOOK_CONFIG: /dev/null\n  - OPERATOR: automation\n")
 config = scratch / "config.yml"
 config.write_text(f"skip_examples: true\npaths:\n  dags_dir: {scratch}/dags\n  base_config: {scratch}/base.yml\n")
 threads = scratch / "threads.json"

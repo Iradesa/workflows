@@ -10,6 +10,18 @@
 # for the result as its last line, `RESULT: <json>`, which t3-thread-wait reads with
 # READ_RESULT: "true".
 #
+# In a workspace that has Broam (skills/broam), the start asks for its budget first and
+# waits for it, for days when it has to. Give the calling DAG a timeout_sec that allows
+# for that. The params from BROAM_OWNER on are for this and do nothing elsewhere:
+# - WORKFLOW names the calling workflow, the same in every run. Without it nobody can
+#   mark the workflow as ready.
+# - MODEL is the only model that the start may use, unless ALSO_MODELS lists more, as
+#   `provider/model,option=value` separated by spaces. Name another provider's only when
+#   the thread may also be moved there later.
+# - LAUNCH_ID is for a run that broam-events started for ready work. When that is not
+#   admitted, this succeeds with an empty THREAD_ID and CREATED false: give the steps
+#   that follow a precondition on CREATED.
+#
 # Exposes THREAD_ID, LINK, and CREATED as step outputs.
 description: Start or reuse a T3 Code thread in a project, with no Git operator unless one is given
 
@@ -31,15 +43,24 @@ params:
   - BANNER: ""
   - THREAD_OPERATOR: ""  # Git operator handle to register for the thread; none by default
   - OUTPUT_SCHEMA: ""  # JSON Schema file for the agent's result
+  - BROAM_OWNER: ""  # product or epic, only when it is not what a person set for the thread or project
+  - WORK_TYPE: ""  # kind of work, such as review; else WORKFLOW
+  - WORKFLOW: ""
+  - ALSO_MODELS: ""
+  - REQUEST_ID: ""  # the same for a repeat of this work; else this run's ID, which a retry keeps
+  - LAUNCH_ID: ""
+  - WAIT_LIMIT_SEC: ""  # wait no longer than this for the budget, and fail
 
-timeout_sec: 120
+# Long enough for a budget that opens at its week's reset. A start that asks nobody ends
+# after 120 seconds, by --deadline.
+timeout_sec: 691200
 
 steps:
   - name: start
     output: RESULT
     run: |
       set -euo pipefail
-      args=(--project "${PROJECT}" --title "${TITLE}")
+      args=(--project "${PROJECT}" --title "${TITLE}" --deadline 120)
       [ -n "${PROVIDER:-}" ] && args+=(--provider "${PROVIDER}")
       [ -n "${MODEL:-}" ] && args+=(--model "${MODEL}")
       if [ -n "${OPTIONS:-}" ]; then
@@ -56,6 +77,14 @@ steps:
       [ -n "${BANNER:-}" ] && args+=(--banner "${BANNER}")
       [ -n "${THREAD_OPERATOR:-}" ] && args+=(--operator "${THREAD_OPERATOR}")
       [ -n "${OUTPUT_SCHEMA:-}" ] && args+=(--output-schema "${OUTPUT_SCHEMA}")
+      [ -n "${BROAM_OWNER:-}" ] && args+=(--owner "${BROAM_OWNER}")
+      [ -n "${WORK_TYPE:-}" ] && args+=(--work-type "${WORK_TYPE}")
+      [ -n "${WORKFLOW:-}" ] && args+=(--workflow "${WORKFLOW}")
+      read -r -a also_list <<< "${ALSO_MODELS:-}"
+      for also in "${also_list[@]}"; do args+=(--also "${also}"); done
+      if [ -n "${LAUNCH_ID:-}" ]; then args+=(--launch-id "${LAUNCH_ID}")
+      else args+=(--request-id "${REQUEST_ID:-t3-thread-start/${DAG_RUN_ID}}"); fi
+      [ -n "${WAIT_LIMIT_SEC:-}" ] && args+=(--wait-limit "${WAIT_LIMIT_SEC}")
       if [ -n "${MESSAGE_B64:-}" ]; then
         printf '%s' "${MESSAGE_B64}" | base64 --decode | t3-thread-start "${args[@]}" --message -
       else
